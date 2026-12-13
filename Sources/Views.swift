@@ -1008,6 +1008,9 @@ struct MainDashboardView: View {
                 withAnimation(.easeOut(duration: 0.16)) {
                     isAccountPickerOpen.toggle()
                 }
+                if isAccountPickerOpen {
+                    store.refreshQuotasIfNeeded(force: false)
+                }
             },
             onRefreshQuota: {
                 store.refreshQuotasIfNeeded(force: true)

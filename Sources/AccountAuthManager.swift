@@ -345,36 +345,71 @@ enum KeychainDriftPolicy {
         return nil
     }
 
+    private static func isAgyhubSwitchState(
+        _ state: CLIAccountManager.CLIActiveState,
+        desktopAppAuthDate: Date?
+    ) -> Bool {
+        if state.source == CLIAccountManager.CLIActiveState.Source.desktopLogin.rawValue {
+            return false
+        }
+        if state.source == CLIAccountManager.CLIActiveState.Source.agyhubSwitch.rawValue {
+            return true
+        }
+        // 兼容旧版未带 source 的 app_expected.json：若 switchedAt 与桌面端 Auth 时间几乎重合，
+        // 说明该记录来自旧版 desktopLogin 同步而非 Agyhub 主动切号，绝不能触发 30 秒保护窗锁定。
+        if let authDate = desktopAppAuthDate,
+           abs(authDate.timeIntervalSince1970 - state.switchedAt) < 0.05 {
+            return false
+        }
+        return true
+    }
+
     static func effectiveExpectedAppEmail(
         appStorageEmail: String,
         desktopAppAuthDate: Date?,
-        expectedSwitchState: CLIAccountManager.CLIActiveState?
+        expectedSwitchState: CLIAccountManager.CLIActiveState?,
+        verifiedDesktopKeychainEmail: String? = nil
     ) -> String {
+        let verified = verifiedDesktopKeychainEmail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let observedDesktopEmail = !verified.isEmpty ? verified : appStorageEmail
         if let st = expectedSwitchState, !st.email.isEmpty {
-            let authTs = desktopAppAuthDate?.timeIntervalSince1970 ?? 0
-            if authTs <= st.switchedAt + desktopAppAuthSwitchProtectionWindow || appStorageEmail.isEmpty {
+            if isAgyhubSwitchState(st, desktopAppAuthDate: desktopAppAuthDate) {
+                let authTs = desktopAppAuthDate?.timeIntervalSince1970 ?? 0
+                if authTs <= st.switchedAt + desktopAppAuthSwitchProtectionWindow || observedDesktopEmail.isEmpty {
+                    return st.email
+                }
+            } else if observedDesktopEmail.isEmpty {
                 return st.email
             }
         }
-        return appStorageEmail
+        return observedDesktopEmail
     }
 
     static func syncedExpectedAppStateAfterDesktopLogin(
         existingExpected: CLIAccountManager.CLIActiveState?,
         appStorageEmail: String,
-        desktopAppAuthDate: Date?
+        desktopAppAuthDate: Date?,
+        verifiedDesktopKeychainEmail: String? = nil
     ) -> CLIAccountManager.CLIActiveState? {
-        guard !appStorageEmail.isEmpty,
+        let verified = verifiedDesktopKeychainEmail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let desktopEmail = !verified.isEmpty ? verified : appStorageEmail
+        guard !desktopEmail.isEmpty,
               let authDate = desktopAppAuthDate else {
             return nil
         }
         let authTs = authDate.timeIntervalSince1970
+        let desktopSource = CLIAccountManager.CLIActiveState.Source.desktopLogin.rawValue
         guard let existing = existingExpected else {
-            return CLIAccountManager.CLIActiveState(email: appStorageEmail, switchedAt: authTs)
+            return CLIAccountManager.CLIActiveState(email: desktopEmail, switchedAt: authTs, source: desktopSource)
         }
-        if existing.email.lowercased() != appStorageEmail.lowercased(),
-           authTs > existing.switchedAt + desktopAppAuthSwitchProtectionWindow {
-            return CLIAccountManager.CLIActiveState(email: appStorageEmail, switchedAt: authTs)
+        if !isAgyhubSwitchState(existing, desktopAppAuthDate: desktopAppAuthDate) {
+            if existing.email.lowercased() != desktopEmail.lowercased() || existing.source != desktopSource {
+                return CLIAccountManager.CLIActiveState(email: desktopEmail, switchedAt: authTs, source: desktopSource)
+            }
+            return nil
+        }
+        if authTs > existing.switchedAt + desktopAppAuthSwitchProtectionWindow {
+            return CLIAccountManager.CLIActiveState(email: desktopEmail, switchedAt: authTs, source: desktopSource)
         }
         return nil
     }
@@ -606,11 +641,18 @@ enum LocalAccountDetector {
 enum CLIAccountManager {
     static let activeService = "gemini"
     static let activeAccount = "antigravity"
+    static let unifiedActiveAccount = "antigravity-unified"
     static let vaultService = "com.antigravity.agyhub.cli-vault"
 
     struct CLIActiveState: Codable {
+        enum Source: String {
+            case agyhubSwitch
+            case desktopLogin
+        }
+
         let email: String
         let switchedAt: TimeInterval
+        var source: String? = nil
     }
 
     static func cliBinaryPath(homeDir: String) -> String {
@@ -621,16 +663,21 @@ enum CLIAccountManager {
         return "agy"
     }
 
-    static func hasActiveCredential() -> Bool {
+    private static func hasKeychainItem(service: String, account: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: activeService,
-            kSecAttrAccount as String: activeAccount,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
             kSecReturnAttributes as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         var ref: CFTypeRef?
         return SecItemCopyMatching(query as CFDictionary, &ref) == errSecSuccess
+    }
+
+    static func hasActiveCredential() -> Bool {
+        hasKeychainItem(service: activeService, account: unifiedActiveAccount)
+            || hasKeychainItem(service: activeService, account: activeAccount)
     }
 
     static func savedVaultAccounts() -> Set<String> {
@@ -796,23 +843,21 @@ enum CLIAccountManager {
     static func writeExpectedAppStateFile(
         email: String?,
         profilesRootDir: String,
-        switchedAt: TimeInterval = Date().timeIntervalSince1970
+        switchedAt: TimeInterval = Date().timeIntervalSince1970,
+        source: String? = nil
     ) {
         let path = expectedAppStatePath(profilesRootDir: profilesRootDir)
         guard let email = email, !email.isEmpty else {
             try? FileManager.default.removeItem(atPath: path)
             return
         }
-        let state = CLIActiveState(email: email, switchedAt: switchedAt)
+        let state = CLIActiveState(email: email, switchedAt: switchedAt, source: source)
         if let data = try? JSONEncoder().encode(state) {
             try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
         }
     }
 
-    static func keychainModificationDate(
-        service: String = activeService,
-        account: String = activeAccount
-    ) -> Date? {
+    private static func singleKeychainModificationDate(service: String, account: String) -> Date? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -827,6 +872,17 @@ enum CLIAccountManager {
         }
         return (attrs[kSecAttrModificationDate as String] as? Date)
             ?? (attrs[kSecAttrCreationDate as String] as? Date)
+    }
+
+    static func keychainModificationDate(
+        service: String = activeService,
+        account: String = activeAccount
+    ) -> Date? {
+        if service == activeService && account == activeAccount {
+            return singleKeychainModificationDate(service: activeService, account: unifiedActiveAccount)
+                ?? singleKeychainModificationDate(service: activeService, account: activeAccount)
+        }
+        return singleKeychainModificationDate(service: service, account: account)
     }
 
     static func parseGlogTimestamp(_ line: String, fallbackDate: Date) -> Date? {
@@ -1082,7 +1138,8 @@ enum CLIAccountManager {
         keychainModDate: Date? = nil,
         hasActiveKeychain: Bool? = nil,
         precomputedAppAuthDate: Date? = nil,
-        precomputedAppStorageEmail: String? = nil
+        precomputedAppStorageEmail: String? = nil,
+        verifiedSharedEmail: String? = nil
     ) -> SharedKeychainResolution {
         let activeExists = hasActiveKeychain ?? hasActiveCredential()
         guard activeExists else { return .empty }
@@ -1127,7 +1184,21 @@ enum CLIAccountManager {
             ))
         }
 
-        if let ad = appAuthDate, let appEmail = appStorageEmail, !appEmail.isEmpty {
+        let verifiedDesktopCandidate: String? = {
+            guard let raw = verifiedSharedEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  let ad = appAuthDate else {
+                return nil
+            }
+            if let kcMod = kcMod, abs(kcMod.timeIntervalSince1970 - ad.timeIntervalSince1970) > 30.0 {
+                return nil
+            }
+            return raw
+        }()
+
+        if let ad = appAuthDate,
+           let appEmail = (verifiedDesktopCandidate ?? appStorageEmail),
+           !appEmail.isEmpty {
             let suppressedByRecentSwitch: Bool
             if let st = state,
                !(kcMod != nil && kcMod!.timeIntervalSince1970 > st.switchedAt + 8.0),
@@ -1233,11 +1304,18 @@ enum CLIAccountManager {
         profilesRootDir: String,
         allowVaultCapture: Bool,
         sharedKeychainEmail: String? = nil,
-        isIndependentMode: Bool = true
+        isIndependentMode: Bool = true,
+        verifiedSharedEmail: String? = nil,
+        forceVaultRefreshIfChanged: Bool = false
     ) -> String? {
         let tokenFileEmail: String?
         if allowVaultCapture {
-            captureSharedKeychainOwnerIntoVault(homeDir: homeDir, profilesRootDir: profilesRootDir)
+            captureSharedKeychainOwnerIntoVault(
+                homeDir: homeDir,
+                profilesRootDir: profilesRootDir,
+                verifiedSharedEmail: verifiedSharedEmail,
+                forceRefreshExistingSlot: forceVaultRefreshIfChanged
+            )
             if isIndependentMode {
                 _ = ensureCLITokenFileIfNeeded(
                     homeDir: homeDir,
@@ -1285,7 +1363,9 @@ enum CLIAccountManager {
         profilesRootDir: String,
         vault: CredentialVault = keychainVault,
         sharedStore: SharedCredentialStore = systemSharedCredential,
-        keychainModDate: Date? = nil
+        keychainModDate: Date? = nil,
+        verifiedSharedEmail: String? = nil,
+        forceRefreshExistingSlot: Bool = false
     ) {
         guard sharedStore.hasActive() else { return }
 
@@ -1293,7 +1373,8 @@ enum CLIAccountManager {
             homeDir: homeDir,
             profilesRootDir: profilesRootDir,
             keychainModDate: keychainModDate,
-            hasActiveKeychain: true
+            hasActiveKeychain: true,
+            verifiedSharedEmail: verifiedSharedEmail
         )
         guard let email = resolution.email, !email.isEmpty else {
             return
@@ -1306,7 +1387,7 @@ enum CLIAccountManager {
         let keychainConsistentWithEvent = (kcMod == nil || resolution.eventDate == nil || kcMod!.timeIntervalSince1970 <= eventTs + 30.0)
         let slots = vault.list()
         var emailMatchesCredential = true
-        if keychainConsistentWithEvent && (!slots.contains(email.lowercased()) || shouldOverwriteActiveStateFile(currentState: state, resolution: resolution)),
+        if keychainConsistentWithEvent && (forceRefreshExistingSlot || !slots.contains(email.lowercased()) || shouldOverwriteActiveStateFile(currentState: state, resolution: resolution)),
            let activeData = sharedStore.read() {
             if let verifiedEmail = credentialEmail(activeData) {
                 let verifiedKey = verifiedEmail.lowercased()
@@ -1318,11 +1399,14 @@ enum CLIAccountManager {
                     } else {
                         LocalAccountDetector.appendLog("⚠️ 捕获拦截串槽：共享钥匙串内置邮箱为「\(verifiedEmail)」（原推断为「\(email)」），已按真实邮箱入库并放弃写入「\(email)」槽位")
                     }
+                } else if vault.read(verifiedKey) != activeData {
+                    _ = vault.write(activeData, verifiedKey)
+                    LocalAccountDetector.appendLog("CLI 凭证保险箱已更新账号槽位: \(verifiedEmail) (来源: \(resolution.source.rawValue))")
                 } else if !emailMatchesCredential {
                     let mismatchKey = "\(email.lowercased())->\(verifiedKey)"
                     if lastCaptureMismatchLogKey != mismatchKey {
                         lastCaptureMismatchLogKey = mismatchKey
-                        LocalAccountDetector.appendLog("⚠️ 共享钥匙串内置邮箱为「\(verifiedEmail)」，与推断账号「\(email)」不一致，跳过捕获与状态覆写")
+                        LocalAccountDetector.appendLog("⚠️ 共享钥匙串内置邮箱为「\(verifiedEmail)」，与推断账号「\(email)」不一致，跳过状态覆写")
                     }
                 }
             } else {
@@ -1375,7 +1459,11 @@ enum CLIAccountManager {
             }
             if sharedStore.write(cachedData) {
                 writeActiveStateFile(email: targetEmail, profilesRootDir: profilesRootDir)
-                writeExpectedAppStateFile(email: targetEmail, profilesRootDir: profilesRootDir)
+                writeExpectedAppStateFile(
+                    email: targetEmail,
+                    profilesRootDir: profilesRootDir,
+                    source: CLIActiveState.Source.agyhubSwitch.rawValue
+                )
                 LocalAccountDetector.appendLog("共享钥匙串 (gemini/antigravity) 已从保险箱切换至: \(targetEmail)")
                 return (true, vault.list())
             }
@@ -1412,10 +1500,36 @@ enum CLIAccountManager {
         let write: (Data) -> Bool
     }
 
+    /// 优先读取 Antigravity v2.40+ / agy 1.5+ 主槽位 `antigravity-unified`，缺失时回退旧槽位 `antigravity`
+    static func readActiveSharedCredentialData(
+        readSlot: (String) -> Data? = { readKeychainData(service: activeService, account: $0) }
+    ) -> Data? {
+        if let unified = readSlot(unifiedActiveAccount) {
+            return unified
+        }
+        return readSlot(activeAccount)
+    }
+
+    /// 按凭证格式写入对应共享钥匙串槽位，并清理另一槽位防止主槽位遮蔽
+    static func writeActiveSharedCredentialData(
+        _ data: Data,
+        writeSlot: (Data, String) -> Bool = { writeKeychainData($0, service: activeService, account: $1) },
+        deleteSlot: (String) -> Void = { deleteKeychainItem(service: activeService, account: $0) }
+    ) -> Bool {
+        if isUnifiedCredential(data) {
+            guard writeSlot(data, unifiedActiveAccount) else { return false }
+            deleteSlot(activeAccount)
+            return true
+        }
+        guard writeSlot(data, activeAccount) else { return false }
+        deleteSlot(unifiedActiveAccount)
+        return true
+    }
+
     static let systemSharedCredential = SharedCredentialStore(
         hasActive: { hasActiveCredential() },
-        read: { readKeychainData(service: activeService, account: activeAccount) },
-        write: { writeKeychainData($0, service: activeService, account: activeAccount) }
+        read: { readActiveSharedCredentialData() },
+        write: { writeActiveSharedCredentialData($0) }
     )
 
     static let keychainVault = CredentialVault(
@@ -1437,6 +1551,18 @@ enum CLIAccountManager {
             return Data(base64Encoded: String(trimmed.dropFirst(prefix.count)))
         }
         return data
+    }
+
+    /// 判断凭证载荷是否携带 Antigravity unified 登录标记
+    static func isUnifiedCredential(_ data: Data) -> Bool {
+        guard let json = decodeCredentialJSON(data),
+              let obj = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else {
+            return false
+        }
+        if let flag = obj["unified"] as? Bool {
+            return flag
+        }
+        return (obj["unified"] as? [String: Any]) != nil
     }
 
     static func credentialEmail(_ data: Data) -> String? {
@@ -1721,6 +1847,8 @@ enum AccountQuotaManager {
     static let minimumSupportedCLIVersion = CLISemVer(major: 1, minor: 1, patch: 11)
     static let autoQuotaCooldown: TimeInterval = 180.0
     static let failureQuotaCooldown: TimeInterval = 300.0
+    static let usagePrintTimeoutSeconds: Int = 35
+    static let usageProcessTimeoutSeconds: TimeInterval = 40.0
 
     static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -1963,6 +2091,7 @@ enum AccountQuotaManager {
     static func shouldAttemptQuotaFetch(
         lastSuccess: Date?,
         lastFailure: Date?,
+        cachedSummary: AccountQuotaSummary? = nil,
         force: Bool = false,
         now: Date = Date()
     ) -> Bool {
@@ -1973,6 +2102,12 @@ enum AccountQuotaManager {
             return false
         }
         if let success = lastSuccess, now.timeIntervalSince(success) < autoQuotaCooldown {
+            // 跨过 5h 重置点且当前缓存仍早于重置时间时，立即允许刷新，避免展示过期的「重置」快照
+            if let fiveHourReset = cachedSummary?.effectiveFiveHourQuota?.resetTime,
+               now >= fiveHourReset,
+               success < fiveHourReset {
+                return true
+            }
             return false
         }
         return true
@@ -2108,6 +2243,12 @@ enum AccountQuotaManager {
                 if proc.isRunning {
                     timedOut = true
                     proc.terminate()
+                    let pid = proc.processIdentifier
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                        if proc.isRunning && pid > 0 {
+                            _ = kill(pid, SIGKILL)
+                        }
+                    }
                 }
             }
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: watchdog)
@@ -2134,25 +2275,42 @@ enum AccountQuotaManager {
         }
     }
 
-    private static func ensureSupportedCLIVersion(agyPath: String, homeDir: String) -> Bool {
-        let modDate = (try? FileManager.default.attributesOfItem(atPath: agyPath)[.modificationDate]) as? Date
+    static func resetVersionCheckCacheForTesting() {
         versionCacheLock.lock()
-        if let cached = cachedVersionCheck, cached.path == agyPath, cached.modDate == modDate {
-            let supported = cached.supported
-            versionCacheLock.unlock()
-            return supported
-        }
+        cachedVersionCheck = nil
         versionCacheLock.unlock()
+    }
+
+    static func ensureSupportedCLIVersion(
+        agyPath: String,
+        homeDir: String,
+        forceRefresh: Bool = false,
+        runVersionCheck: ((String, [String: String]) -> (exitCode: Int32, stdout: Data, stderr: Data))? = nil
+    ) -> Bool {
+        let modDate = (try? FileManager.default.attributesOfItem(atPath: agyPath)[.modificationDate]) as? Date
+        if !forceRefresh {
+            versionCacheLock.lock()
+            if let cached = cachedVersionCheck, cached.path == agyPath, cached.modDate == modDate {
+                let supported = cached.supported
+                versionCacheLock.unlock()
+                return supported
+            }
+            versionCacheLock.unlock()
+        }
 
         let env = buildUsageProbeEnvironment(target: .activeApp, homeDir: homeDir)
-        let res = runCapturedProcess(
+        let res = runVersionCheck?(agyPath, env) ?? runCapturedProcess(
             executablePath: agyPath,
             arguments: ["--version"],
             environment: env,
             timeoutSeconds: 5.0
         )
         let outText = String(data: res.stdout, encoding: .utf8) ?? ""
-        let supported = (res.exitCode == 0) && isSupportedCLIVersion(outText)
+        // 仅在进程正常退出且成功解析出版本号时写入缓存，避免自更新瞬间或瞬时故障把 supported=false 永久锁死
+        guard res.exitCode == 0, let parsed = parseCLIVersion(outText) else {
+            return false
+        }
+        let supported = parsed >= minimumSupportedCLIVersion
 
         versionCacheLock.lock()
         cachedVersionCheck = CachedVersionCheck(path: agyPath, modDate: modDate, supported: supported)
@@ -2192,11 +2350,27 @@ enum AccountQuotaManager {
         }
     }
 
+    /// 核对官方 CLI 本次探针日志中实际鉴权邮箱，防止新版本 CLI 在钥匙串解锁时静默回退到另一账号并串写配额缓存
+    static func isProbeAuthLogMismatched(
+        homeDir: String,
+        expectedEmail: String,
+        probeStartedAt: Date
+    ) -> Bool {
+        let expectedKey = expectedEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !expectedKey.isEmpty,
+              let auth = CLIAccountManager.detectLatestLogAuth(homeDir: homeDir),
+              auth.date >= probeStartedAt.addingTimeInterval(-2.0) else {
+            return false
+        }
+        return auth.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != expectedKey
+    }
+
     static func fetchActiveSlotQuota(
         target: QuotaSlotTarget,
         email: String,
         tier: String?,
         homeDir: String,
+        forceRefreshVersionCheck: Bool = false,
         resolveSlotOwner: ((QuotaSlotTarget, String) -> String?)? = nil,
         runCLI: ((QuotaSlotTarget, String) async -> (exitCode: Int32, stdout: Data, stderr: Data))? = nil
     ) async -> QuotaFetchResult {
@@ -2233,7 +2407,7 @@ enum AccountQuotaManager {
             }
             let outcome = await withCheckedContinuation { continuation in
                 officialProbeQueue.async {
-                    guard ensureSupportedCLIVersion(agyPath: agyPath, homeDir: homeDir) else {
+                    guard ensureSupportedCLIVersion(agyPath: agyPath, homeDir: homeDir, forceRefresh: forceRefreshVersionCheck) else {
                         continuation.resume(returning: SyncProbeOutcome.unsupportedOrMissingBinary)
                         return
                     }
@@ -2242,13 +2416,15 @@ enum AccountQuotaManager {
                         return
                     }
                     let env = buildUsageProbeEnvironment(target: target, homeDir: homeDir)
+                    let probeStartedAt = Date()
                     let res = runCapturedProcess(
                         executablePath: agyPath,
-                        arguments: ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"],
+                        arguments: ["-p", "/usage", "--output-format", "json", "--print-timeout", "\(usagePrintTimeoutSeconds)s"],
                         environment: env,
-                        timeoutSeconds: 25.0
+                        timeoutSeconds: usageProcessTimeoutSeconds
                     )
-                    guard slotOwnerMatches() else {
+                    guard slotOwnerMatches(),
+                          !isProbeAuthLogMismatched(homeDir: homeDir, expectedEmail: expectedKey, probeStartedAt: probeStartedAt) else {
                         continuation.resume(returning: SyncProbeOutcome.slotMismatch)
                         return
                     }

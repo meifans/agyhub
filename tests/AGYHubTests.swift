@@ -152,6 +152,11 @@ struct AGYHubTestsRunner {
         testLiveSlotOwnerVerificationBlocksCLIFallbackAndMidProbeSwap()
         testSessionDetailTokenBarPolicySlicesAndEdgeCases()
         testRedesignThemeTokensBreadcrumbsAndUsageLegendPolicies()
+        testQuotaVersionCacheDoesNotStickOnTransientFailureAndFiveHourResetRefreshes()
+        testPostSwitchQuotaRefreshRetriesOnTransientFailureAndUsesGenerousTimeout()
+        testUnifiedAndLegacyKeychainSlotReadWriteRouting()
+        testDesktopLoginWithDelayedAppStorageFlushDoesNotLatchStaleAccount()
+        testUsageProbeRejectsMismatchedCLILogAuth()
 
         if failures > 0 {
             fputs("\n❌ 共 \(failures) 个断言失败\n", stderr)
@@ -6829,5 +6834,316 @@ for line in sys.stdin:
         let peakByCost = UsageAnalyticsPolicy.peakBar(in: mockSummary.bars, by: .cost)
         expectEqual(peakByCost?.id, "14", "默认态应正确识别费用峰值柱 14")
         expect(UsageAnalyticsPolicy.peakBar(in: [], by: .cost) == nil, "空柱列表峰值应返回 nil")
+    }
+
+    static func testQuotaVersionCacheDoesNotStickOnTransientFailureAndFiveHourResetRefreshes() {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+
+        let binDir = "\(home)/.local/bin"
+        try? FileManager.default.createDirectory(atPath: binDir, withIntermediateDirectories: true)
+        let agyPath = "\(binDir)/agy"
+        FileManager.default.createFile(atPath: agyPath, contents: Data("#!/bin/sh\necho 1.5.20\n".utf8), attributes: [.posixPermissions: 0o755])
+
+        AccountQuotaManager.resetVersionCheckCacheForTesting()
+        var versionCalls = 0
+        let firstTry = AccountQuotaManager.ensureSupportedCLIVersion(
+            agyPath: agyPath,
+            homeDir: home,
+            runVersionCheck: { _, _ in
+                versionCalls += 1
+                return (-1, Data(), Data("busy".utf8))
+            }
+        )
+        expect(!firstTry, "CLI 自更新瞬间执行失败应返回 false")
+
+        let secondTry = AccountQuotaManager.ensureSupportedCLIVersion(
+            agyPath: agyPath,
+            homeDir: home,
+            runVersionCheck: { _, _ in
+                versionCalls += 1
+                return (0, Data("1.5.20\n".utf8), Data())
+            }
+        )
+        expect(secondTry, "瞬时执行失败绝不能被永久缓存，恢复正常后同 modDate 必须立即探测成功")
+        expectEqual(versionCalls, 2, "第一次失败未缓存后，第二次应重新探测")
+
+        let thirdTry = AccountQuotaManager.ensureSupportedCLIVersion(
+            agyPath: agyPath,
+            homeDir: home,
+            runVersionCheck: { _, _ in
+                versionCalls += 1
+                return (0, Data("1.5.20\n".utf8), Data())
+            }
+        )
+        expect(thirdTry, "成功验证版本后应命中缓存返回 true")
+        expectEqual(versionCalls, 2, "成功版本应被缓存，无需重复拉起 --version")
+
+        // 5 小时窗口跨过 resetTime 后，即使在 180s 成功冷却期内也应允许自动刷新
+        let resetAt = Date(timeIntervalSince1970: 1_700_000_100)
+        let lastSuccess = Date(timeIntervalSince1970: 1_700_000_050)
+        let nowAfterReset = Date(timeIntervalSince1970: 1_700_000_120)
+        let summaryBeforeReset = AccountQuotaSummary(
+            email: "alice@example.com",
+            isUltra: false,
+            geminiQuota: WeeklyQuotaBucket(remainingFraction: 0.9, resetTime: resetAt.addingTimeInterval(86400), resetTimeStr: nil),
+            argonQuota: nil,
+            geminiFiveHourQuota: WeeklyQuotaBucket(remainingFraction: 0.99, resetTime: resetAt, resetTimeStr: nil),
+            argonFiveHourQuota: nil,
+            lastFetched: lastSuccess
+        )
+        expect(
+            AccountQuotaManager.shouldAttemptQuotaFetch(
+                lastSuccess: lastSuccess,
+                lastFailure: nil,
+                cachedSummary: summaryBeforeReset,
+                force: false,
+                now: nowAfterReset
+            ),
+            "5h 额度已过重置时间且缓存早于重置时间，应立即允许自动刷新而非傻等 180s 冷却"
+        )
+        expect(
+            !AccountQuotaManager.shouldAttemptQuotaFetch(
+                lastSuccess: lastSuccess,
+                lastFailure: Date(timeIntervalSince1970: 1_700_000_110),
+                cachedSummary: summaryBeforeReset,
+                force: false,
+                now: nowAfterReset
+            ),
+            "即使 5h 已过重置时间，处于失败退避期内的自动刷新仍应退避，防止死循环轰炸"
+        )
+    }
+
+    @MainActor
+    static func testPostSwitchQuotaRefreshRetriesOnTransientFailureAndUsesGenerousTimeout() {
+        expect(AccountQuotaManager.usagePrintTimeoutSeconds >= 35, "agy /usage 空闲耗时已达 ~17s，--print-timeout 必须 >= 35s 以避免切号冷启动误超时")
+        expect(AccountQuotaManager.usageProcessTimeoutSeconds >= 40.0, "agy /usage 外层进程超时必须大于 print-timeout (>= 40s)")
+
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+
+        let now = Date()
+        let staleBob = AccountQuotaSummary(
+            email: "bob@example.com",
+            isUltra: false,
+            geminiQuota: WeeklyQuotaBucket(remainingFraction: 0.83, resetTime: now.addingTimeInterval(2 * 86400), resetTimeStr: nil),
+            argonQuota: nil,
+            geminiFiveHourQuota: WeeklyQuotaBucket(remainingFraction: 0.37, resetTime: now.addingTimeInterval(-60), resetTimeStr: nil),
+            argonFiveHourQuota: nil,
+            lastFetched: now.addingTimeInterval(-3600)
+        )
+        AccountQuotaManager.saveQuotaCache(["bob@example.com": staleBob], homeDir: home)
+
+        let freshBobJSON = """
+        {"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.99,"reset_time":"2099-01-08T00:00:00Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.99,"reset_time":"2099-01-01T05:00:00Z"}]}]}}}
+        """.data(using: .utf8)!
+
+        let suite = "com.antigravity.agyhub.tests.quotaretry.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AGYHubStore(startMonitoring: false, userDefaults: defaults, homeDir: home)
+        store.profiles = [
+            AGYProfile(name: "bob@example.com", email: "bob@example.com", userDataDir: "")
+        ]
+        store.expectedAppEmail = "bob@example.com"
+        store.appStorageEmail = "bob@example.com"
+        store.isCLIIndependentMode = false
+
+        var attempts = 0
+        store.quotaProbeRunner = { _, _, _, _ in
+            attempts += 1
+            if attempts == 1 {
+                return (-1, Data(), Data("timeout during app cold start".utf8))
+            }
+            return (0, freshBobJSON, Data())
+        }
+
+        store.refreshQuotasIfNeeded(force: true, retryOnFailure: true, retryDelaySeconds: 0.05)
+        let deadline = Date().addingTimeInterval(2.5)
+        while (attempts < 2 || !store.fetchingQuotaEmails.isEmpty) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+
+        expectEqual(attempts, 2, "切号后首次探测遭遇瞬时失败时，应自动退避重试一次而非直接锁死 300s")
+        expectEqual(store.accountQuotas["bob@example.com"]?.geminiQuota?.percentage, 99, "重试成功后周额度应刷新为 99%")
+        expectEqual(store.accountQuotas["bob@example.com"]?.effectiveFiveHourQuota?.percentage, 99, "重试成功后 5h 额度应刷新为 99%")
+        store.shutdownBackgroundWorkers()
+    }
+
+    static func testUnifiedAndLegacyKeychainSlotReadWriteRouting() {
+        let legacyAlice = credentialJSON(email: "alice@example.com", accessToken: "tok-alice")
+        let unifiedBob = "{\"token\":{\"access_token\":\"tok-bob\"},\"auth_method\":\"consumer\",\"unified\":true,\"id_token_email\":\"bob@example.com\"}".data(using: .utf8)!
+        let unifiedBobPrefixed = ("go-keyring-base64:" + unifiedBob.base64EncodedString()).data(using: .utf8)!
+
+        expect(!CLIAccountManager.isUnifiedCredential(legacyAlice), "旧版凭证不含 unified 字段时应识别为非 unified")
+        expect(CLIAccountManager.isUnifiedCredential(unifiedBob), "含 unified=true 的纯 JSON 凭证应识别为 unified")
+        expect(CLIAccountManager.isUnifiedCredential(unifiedBobPrefixed), "go-keyring-base64 包裹的 unified 凭证解包后也应识别为 unified")
+
+        var slots: [String: Data] = [
+            CLIAccountManager.activeAccount: legacyAlice,
+            CLIAccountManager.unifiedActiveAccount: unifiedBob
+        ]
+        let readBoth = CLIAccountManager.readActiveSharedCredentialData { acc in slots[acc] }
+        expectEqual(readBoth, unifiedBob, "同时存在两个槽位时，必须优先读取 antigravity-unified 主槽位")
+
+        slots.removeValue(forKey: CLIAccountManager.unifiedActiveAccount)
+        let readFallback = CLIAccountManager.readActiveSharedCredentialData { acc in slots[acc] }
+        expectEqual(readFallback, legacyAlice, "主槽位缺失时应回退读取 antigravity 旧槽位")
+
+        // 写入 unified 凭证时，应写入 antigravity-unified 并清理旧槽位 antigravity
+        let wroteUnified = CLIAccountManager.writeActiveSharedCredentialData(
+            unifiedBob,
+            writeSlot: { data, acc in
+                slots[acc] = data
+                return true
+            },
+            deleteSlot: { acc in
+                slots.removeValue(forKey: acc)
+            }
+        )
+        expect(wroteUnified, "写入 unified 凭证应成功")
+        expectEqual(slots[CLIAccountManager.unifiedActiveAccount], unifiedBob, "unified 凭证必须写入 antigravity-unified 槽位")
+        expect(slots[CLIAccountManager.activeAccount] == nil, "写入 unified 凭证后必须清理残留旧槽位 antigravity")
+
+        // 切回旧版非 unified 凭证时，必须删除 antigravity-unified 防遮蔽，并写入 antigravity
+        let wroteLegacy = CLIAccountManager.writeActiveSharedCredentialData(
+            legacyAlice,
+            writeSlot: { data, acc in
+                slots[acc] = data
+                return true
+            },
+            deleteSlot: { acc in
+                slots.removeValue(forKey: acc)
+            }
+        )
+        expect(wroteLegacy, "写入旧版凭证应成功")
+        expectEqual(slots[CLIAccountManager.activeAccount], legacyAlice, "旧版凭证必须写入 antigravity 槽位")
+        expect(slots[CLIAccountManager.unifiedActiveAccount] == nil, "切回旧版凭证时必须清理 antigravity-unified，防止其作为主槽位遮蔽旧槽位")
+    }
+
+    static func testDesktopLoginWithDelayedAppStorageFlushDoesNotLatchStaleAccount() {
+        let tSwitch = glogDate(12, 13, 13, 35, 45).timeIntervalSince1970
+        let tLogin = glogDate(12, 13, 14, 12, 52).timeIntervalSince1970 + 0.465433
+        let existingSwitch = CLIAccountManager.CLIActiveState(
+            email: "gmeifans@gmail.com",
+            switchedAt: tSwitch,
+            source: CLIAccountManager.CLIActiveState.Source.agyhubSwitch.rawValue
+        )
+
+        // 1) 桌面端重登瞬间 app_storage.json 尚未落盘（仍残留旧号 haidicauzzi461），随后 62s 才落盘成 carol
+        let firstSync = KeychainDriftPolicy.syncedExpectedAppStateAfterDesktopLogin(
+            existingExpected: existingSwitch,
+            appStorageEmail: "haidicauzzi461@gmail.com",
+            desktopAppAuthDate: Date(timeIntervalSince1970: tLogin)
+        )
+        expectEqual(firstSync?.email, "haidicauzzi461@gmail.com", "首轮仅见旧 app_storage 时应暂存该邮箱")
+
+        let healedEffective = KeychainDriftPolicy.effectiveExpectedAppEmail(
+            appStorageEmail: "carol@gmail.com",
+            desktopAppAuthDate: Date(timeIntervalSince1970: tLogin),
+            expectedSwitchState: firstSync
+        )
+        expectEqual(healedEffective, "carol@gmail.com", "desktopLogin 同步态绝不能开启 30s 自锁窗；app_storage 延迟落盘后必须立即纠偏为 carol")
+
+        let healedSync = KeychainDriftPolicy.syncedExpectedAppStateAfterDesktopLogin(
+            existingExpected: firstSync,
+            appStorageEmail: "carol@gmail.com",
+            desktopAppAuthDate: Date(timeIntervalSince1970: tLogin)
+        )
+        expectEqual(healedSync?.email, "carol@gmail.com", "app_expected.json 也必须同步更新为延迟落盘后的真实邮箱 carol")
+
+        // 2) 兼容修复前已污染落盘的旧版 app_expected.json（无 source 字段且 switchedAt == authTs）
+        let legacyPoisoned = CLIAccountManager.CLIActiveState(
+            email: "haidicauzzi461@gmail.com",
+            switchedAt: tLogin
+        )
+        let healedPoisonedEffective = KeychainDriftPolicy.effectiveExpectedAppEmail(
+            appStorageEmail: "gmeifans@gmail.com",
+            desktopAppAuthDate: Date(timeIntervalSince1970: tLogin),
+            expectedSwitchState: legacyPoisoned
+        )
+        expectEqual(healedPoisonedEffective, "gmeifans@gmail.com", "历史上已写脏的 switchedAt==authTs 记录在 app_storage 落盘后必须自动纠偏")
+
+        let healedPoisonedSync = KeychainDriftPolicy.syncedExpectedAppStateAfterDesktopLogin(
+            existingExpected: legacyPoisoned,
+            appStorageEmail: "gmeifans@gmail.com",
+            desktopAppAuthDate: Date(timeIntervalSince1970: tLogin)
+        )
+        expectEqual(healedPoisonedSync?.email, "gmeifans@gmail.com", "历史上已写脏的 app_expected.json 必须被自动覆盖为 gmeifans")
+
+        // 3) 当已读取到与桌面端登录同秒写入的钥匙串真实邮箱时，无需等 62 秒 app_storage 落盘即可直接认定新号
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        let pRoot = "\(home)/.agy-profiles"
+        let appStorage = "\(home)/Library/Application Support/Antigravity/app_storage.json"
+        try? "{\"agy.onboarding.lastLoginUsername\":\"haidicauzzi461@gmail.com\"}".write(toFile: appStorage, atomically: true, encoding: .utf8)
+        let lsLog = "\(home)/Library/Logs/Antigravity/language_server.log"
+        try? "I1213 14:12:52.465433 91664 server.go:6208] Auth succeeded, refreshing features and managers\n"
+            .write(toFile: lsLog, atomically: true, encoding: .utf8)
+
+        let resolution = CLIAccountManager.resolveSharedKeychainOwner(
+            homeDir: home,
+            profilesRootDir: pRoot,
+            keychainModDate: Date(timeIntervalSince1970: tLogin),
+            hasActiveKeychain: true,
+            verifiedSharedEmail: "gmeifans@gmail.com"
+        )
+        expectEqual(resolution.email, "gmeifans@gmail.com", "桌面端登录当秒钥匙串内置邮箱应优先于尚未落盘的旧 app_storage")
+        expect(resolution.source == .desktopApp, "来源应识别为 desktopApp")
+
+        let immediateSync = KeychainDriftPolicy.syncedExpectedAppStateAfterDesktopLogin(
+            existingExpected: existingSwitch,
+            appStorageEmail: "haidicauzzi461@gmail.com",
+            desktopAppAuthDate: Date(timeIntervalSince1970: tLogin),
+            verifiedDesktopKeychainEmail: "gmeifans@gmail.com"
+        )
+        expectEqual(immediateSync?.email, "gmeifans@gmail.com", "有钥匙串同秒实证邮箱时，app_expected.json 不应暂存旧号而应一步到位写为 gmeifans")
+    }
+
+    static func testUsageProbeRejectsMismatchedCLILogAuth() {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+
+        let now = Date()
+        let cal = Calendar(identifier: .gregorian)
+        let mm = cal.component(.month, from: now)
+        let dd = cal.component(.day, from: now)
+        let hh = cal.component(.hour, from: now)
+        let min = cal.component(.minute, from: now)
+        let ss = cal.component(.second, from: now)
+        let stamp = String(format: "%02d%02d %02d:%02d:%02d.100000", mm, dd, hh, min, ss)
+
+        let cliLog = "\(home)/.gemini/antigravity-cli/log/cli-probe.log"
+        let logText = """
+        I\(stamp) 1 auth.go:187] ChainedAuth: authenticated via keyring (effective: keyring)
+        I\(stamp) 1 server_oauth.go:314] applyAuthResult: email=haidicauzzi461@gmail.com, authMethod=consumer, quotaProject=
+        """
+        try? logText.write(toFile: cliLog, atomically: true, encoding: .utf8)
+
+        expect(
+            AccountQuotaManager.isProbeAuthLogMismatched(
+                homeDir: home,
+                expectedEmail: "gmeifans@gmail.com",
+                probeStartedAt: now.addingTimeInterval(-1.0)
+            ),
+            "agy 实际以钥匙串另一账号鉴权时，必须判定槽位不匹配，严禁串写配额缓存"
+        )
+        expect(
+            !AccountQuotaManager.isProbeAuthLogMismatched(
+                homeDir: home,
+                expectedEmail: "haidicauzzi461@gmail.com",
+                probeStartedAt: now.addingTimeInterval(-1.0)
+            ),
+            "agy 实际鉴权邮箱与目标邮箱一致时应放行"
+        )
+        expect(
+            !AccountQuotaManager.isProbeAuthLogMismatched(
+                homeDir: home,
+                expectedEmail: "gmeifans@gmail.com",
+                probeStartedAt: now.addingTimeInterval(30.0)
+            ),
+            "早于本次探针启动时间的历史日志不应误判为本次串号"
+        )
     }
 }

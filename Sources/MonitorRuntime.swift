@@ -973,6 +973,8 @@ final class AGYHubStore: ObservableObject {
     private var isCLISwitchInProgress: Bool = false
     private var lastFSEventFetchAt: Date? = nil
     private var lastCLIStateRefreshAt: Date? = nil
+    private var lastObservedSharedKeychainModDate: Date? = nil
+    private var cachedVerifiedSharedKeychainEmail: String? = nil
 
     private let isMonitoringEnabled: Bool
     private let userDefaults: UserDefaults
@@ -1044,7 +1046,23 @@ final class AGYHubStore: ObservableObject {
         }
     }
 
-    func refreshQuotasIfNeeded(force: Bool = false) {
+    func refreshQuotasIfNeeded(
+        force: Bool = false,
+        retryOnFailure: Bool = false,
+        retryDelaySeconds: TimeInterval = 4.0
+    ) {
+        executeQuotaRefresh(
+            force: force,
+            retryRemaining: retryOnFailure ? 1 : 0,
+            retryDelaySeconds: retryDelaySeconds
+        )
+    }
+
+    private func executeQuotaRefresh(
+        force: Bool,
+        retryRemaining: Int,
+        retryDelaySeconds: TimeInterval
+    ) {
         let hDir = homeDir
         let activeApp = resolvedExpectedAppEmail
         let activeCLI = activeCLIProfileName
@@ -1068,9 +1086,12 @@ final class AGYHubStore: ObservableObject {
             if slot == .activeApp && hasSharedKeychainMismatch {
                 continue
             }
+            let shortKey = email.components(separatedBy: "@").first ?? email
+            let cachedSummary = accountQuotas[email] ?? accountQuotas[shortKey]
             guard AccountQuotaManager.shouldAttemptQuotaFetch(
                 lastSuccess: lastQuotaFetchTimes[email],
                 lastFailure: lastQuotaFailureTimes[email],
+                cachedSummary: cachedSummary,
                 force: force
             ) else {
                 continue
@@ -1098,6 +1119,7 @@ final class AGYHubStore: ObservableObject {
                     email: email,
                     tier: tier,
                     homeDir: hDir,
+                    forceRefreshVersionCheck: force,
                     resolveSlotOwner: customOwnerResolver,
                     runCLI: cliRunner
                 )
@@ -1136,10 +1158,42 @@ final class AGYHubStore: ObservableObject {
                     case .authRequired:
                         self.expiredQuotaEmails.insert(email)
                         self.lastQuotaFailureTimes[email] = Date()
+                        LocalAccountDetector.appendLog("额度探测需要重新认证 [\(email)]")
                     case .failed:
-                        self.lastQuotaFailureTimes[email] = Date()
+                        if retryRemaining > 0 {
+                            LocalAccountDetector.appendLog("额度探测瞬时失败 [\(email)]，将在 \(String(format: "%.1f", retryDelaySeconds))s 后自动重试")
+                            DispatchQueue.main.asyncAfter(deadline: .now() + retryDelaySeconds) { [weak self] in
+                                guard let self = self,
+                                      currentEpoch == self.quotaEpoch(for: slot),
+                                      !self.isSlotSwitchInProgress(for: slot) else {
+                                    return
+                                }
+                                self.executeQuotaRefresh(
+                                    force: true,
+                                    retryRemaining: retryRemaining - 1,
+                                    retryDelaySeconds: retryDelaySeconds
+                                )
+                            }
+                        } else {
+                            self.lastQuotaFailureTimes[email] = Date()
+                            LocalAccountDetector.appendLog("额度探测失败 [\(email)]，进入失败冷却窗口")
+                        }
                     case .slotMismatch:
-                        break
+                        if retryRemaining > 0 {
+                            LocalAccountDetector.appendLog("额度探测检测到槽位未就绪 [\(email)]，将在 \(String(format: "%.1f", retryDelaySeconds))s 后自动重试")
+                            DispatchQueue.main.asyncAfter(deadline: .now() + retryDelaySeconds) { [weak self] in
+                                guard let self = self,
+                                      currentEpoch == self.quotaEpoch(for: slot),
+                                      !self.isSlotSwitchInProgress(for: slot) else {
+                                    return
+                                }
+                                self.executeQuotaRefresh(
+                                    force: true,
+                                    retryRemaining: retryRemaining - 1,
+                                    retryDelaySeconds: retryDelaySeconds
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1883,16 +1937,34 @@ final class AGYHubStore: ObservableObject {
         let capturedExpectedAtStart = expectedAppEmail
         let capturedAppEpochAtStart = appQuotaEpoch
         let capturedCliEpochAtStart = cliQuotaEpoch
+        let prevKcMod = lastObservedSharedKeychainModDate
+        let prevVerifiedEmail = cachedVerifiedSharedKeychainEmail
         DispatchQueue.global(qos: .utility).async { [weak self] in
             autoreleasepool {
                 let mainDir = "\(hDir)/Library/Application Support/Antigravity"
                 let storageEmail = LocalAccountDetector.detectEmailFromUserDataDir(mainDir) ?? storageEmailSnapshot
                 let appAuthDate = CLIAccountManager.detectLatestDesktopAppAuthDate(homeDir: hDir)
+                let currentKcMod = CLIAccountManager.keychainModificationDate()
+                let kcModChanged = (currentKcMod != prevKcMod)
+                let verifiedSharedEmail: String?
+                if authorized, currentKcMod != nil {
+                    if kcModChanged || prevVerifiedEmail == nil {
+                        verifiedSharedEmail = CLIAccountManager.systemSharedCredential.read().flatMap {
+                            CLIAccountManager.credentialEmail($0)
+                        }
+                    } else {
+                        verifiedSharedEmail = prevVerifiedEmail
+                    }
+                } else {
+                    verifiedSharedEmail = nil
+                }
                 let resolution = CLIAccountManager.resolveSharedKeychainOwner(
                     homeDir: hDir,
                     profilesRootDir: pRoot,
+                    keychainModDate: currentKcMod,
                     precomputedAppAuthDate: appAuthDate,
-                    precomputedAppStorageEmail: storageEmail
+                    precomputedAppStorageEmail: storageEmail,
+                    verifiedSharedEmail: verifiedSharedEmail
                 )
                 let sharedEmailFallback = resolution.email ?? (storageEmail.isEmpty ? nil : storageEmail)
                 let activeCLI = CLIAccountManager.detectActiveCLIProfile(
@@ -1900,13 +1972,17 @@ final class AGYHubStore: ObservableObject {
                     profilesRootDir: pRoot,
                     allowVaultCapture: authorized,
                     sharedKeychainEmail: sharedEmailFallback,
-                    isIndependentMode: isIndependent
+                    isIndependentMode: isIndependent,
+                    verifiedSharedEmail: verifiedSharedEmail,
+                    forceVaultRefreshIfChanged: kcModChanged
                 )
+                let desktopVerifiedEmail: String? = (resolution.source == .desktopApp) ? resolution.email : nil
                 let existingExpected = CLIAccountManager.readExpectedAppStateFile(profilesRootDir: pRoot)
                 let advancedExpected = KeychainDriftPolicy.syncedExpectedAppStateAfterDesktopLogin(
                     existingExpected: existingExpected,
                     appStorageEmail: storageEmail,
-                    desktopAppAuthDate: appAuthDate
+                    desktopAppAuthDate: appAuthDate,
+                    verifiedDesktopKeychainEmail: desktopVerifiedEmail
                 )
                 let switchState = advancedExpected ?? KeychainDriftPolicy.resolveExpectedSwitchState(
                     expectedAppState: existingExpected,
@@ -1917,13 +1993,15 @@ final class AGYHubStore: ObservableObject {
                     CLIAccountManager.writeExpectedAppStateFile(
                         email: updatedExpected.email,
                         profilesRootDir: pRoot,
-                        switchedAt: updatedExpected.switchedAt
+                        switchedAt: updatedExpected.switchedAt,
+                        source: updatedExpected.source
                     )
                 }
                 let computedExpectedApp = KeychainDriftPolicy.effectiveExpectedAppEmail(
                     appStorageEmail: storageEmail,
                     desktopAppAuthDate: appAuthDate,
-                    expectedSwitchState: switchState
+                    expectedSwitchState: switchState,
+                    verifiedDesktopKeychainEmail: desktopVerifiedEmail
                 )
                 let slots = authorized ? CLIAccountManager.savedVaultAccounts() : []
                 let tokenFileReady = isIndependent ? CLIAccountManager.isCLITokenFileHealthy(homeDir: hDir) : true
@@ -1932,11 +2010,15 @@ final class AGYHubStore: ObservableObject {
                     guard let self = self else { return }
                     self.isRefreshingCLIState = false
                     guard !self.isAppSwitchInProgress else { return }
-                    if !storageEmail.isEmpty && self.appStorageEmail != storageEmail {
-                        self.appStorageEmail = storageEmail
-                    }
-                    if self.sharedKeychainResolution != resolution {
-                        self.sharedKeychainResolution = resolution
+                    self.lastObservedSharedKeychainModDate = currentKcMod
+                    self.cachedVerifiedSharedKeychainEmail = verifiedSharedEmail
+                    if self.appQuotaEpoch == capturedAppEpochAtStart {
+                        if !storageEmail.isEmpty && self.appStorageEmail != storageEmail {
+                            self.appStorageEmail = storageEmail
+                        }
+                        if self.sharedKeychainResolution != resolution {
+                            self.sharedKeychainResolution = resolution
+                        }
                     }
                     if self.appQuotaEpoch == capturedAppEpochAtStart,
                        self.expectedAppEmail == capturedExpectedAtStart,
@@ -2111,7 +2193,7 @@ final class AGYHubStore: ObservableObject {
                     }
 
                     self.showBanner(L10n.bannerCLISwitched(targetEmail, bgCount: bgCount, self.resolvedLanguage))
-                    self.refreshQuotasIfNeeded(force: true)
+                    self.refreshQuotasIfNeeded(force: true, retryOnFailure: true)
                 } else {
                     if let currentFileEmail = currentFileEmail {
                         self.activeCLIProfileName = currentFileEmail
@@ -2137,6 +2219,8 @@ final class AGYHubStore: ObservableObject {
         let pRoot = profilesRootDir
         appQuotaEpoch &+= 1
         isAppSwitchInProgress = true
+        lastObservedSharedKeychainModDate = nil
+        cachedVerifiedSharedKeychainEmail = nil
         showBanner(L10n.bannerRestoringAppKeychain(targetEmail, resolvedLanguage))
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = CLIAccountManager.restoreSharedKeychainFromVault(
@@ -2159,7 +2243,7 @@ final class AGYHubStore: ObservableObject {
                         isTokenRefreshHijack: false
                     )
                     self.showBanner(L10n.bannerRestoredAppKeychain(targetEmail, bgCount: bgCount, self.resolvedLanguage))
-                    self.refreshQuotasIfNeeded(force: true)
+                    self.refreshQuotasIfNeeded(force: true, retryOnFailure: true)
                 } else {
                     self.showBanner(L10n.bannerRestoreMissingSlot(targetEmail, self.resolvedLanguage))
                 }
@@ -2246,6 +2330,8 @@ final class AGYHubStore: ObservableObject {
         )
         appQuotaEpoch &+= 1
         isAppSwitchInProgress = true
+        lastObservedSharedKeychainModDate = nil
+        cachedVerifiedSharedKeychainEmail = nil
         activeProfileName = profile.name
         observedActiveAppEmail = targetEmail.lowercased()
         if AccountSortOrder.markProfileUsed(
@@ -2367,7 +2453,7 @@ final class AGYHubStore: ObservableObject {
                         isTokenRefreshHijack: false
                     )
                     self.showBanner(L10n.bannerSwitchedApp(profile.name, self.resolvedLanguage))
-                    self.refreshQuotasIfNeeded(force: true)
+                    self.refreshQuotasIfNeeded(force: true, retryOnFailure: true)
                 } else {
                     self.showBanner(L10n.bannerSwitchedAppNeedsLogin(profile.name, self.resolvedLanguage))
                 }
