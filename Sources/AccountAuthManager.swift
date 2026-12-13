@@ -1399,9 +1399,13 @@ enum CLIAccountManager {
                     } else {
                         LocalAccountDetector.appendLog("⚠️ 捕获拦截串槽：共享钥匙串内置邮箱为「\(verifiedEmail)」（原推断为「\(email)」），已按真实邮箱入库并放弃写入「\(email)」槽位")
                     }
-                } else if vault.read(verifiedKey) != activeData {
-                    _ = vault.write(activeData, verifiedKey)
-                    LocalAccountDetector.appendLog("CLI 凭证保险箱已更新账号槽位: \(verifiedEmail) (来源: \(resolution.source.rawValue))")
+                } else if let existing = vault.read(verifiedKey), existing != activeData {
+                    if shouldAllowVaultOverwrite(existing: existing, incoming: activeData) {
+                        _ = vault.write(activeData, verifiedKey)
+                        LocalAccountDetector.appendLog("CLI 凭证保险箱已更新账号槽位: \(verifiedEmail) (来源: \(resolution.source.rawValue))")
+                    } else {
+                        LocalAccountDetector.appendLog("⚠️ 跳过降级覆写：保险箱「\(verifiedEmail)」已存 Antigravity unified 凭证，拒绝被旧版非 unified 凭证覆盖")
+                    }
                 } else if !emailMatchesCredential {
                     let mismatchKey = "\(email.lowercased())->\(verifiedKey)"
                     if lastCaptureMismatchLogKey != mismatchKey {
@@ -1442,8 +1446,13 @@ enum CLIAccountManager {
                    guessed.lowercased() != actualEmail.lowercased() {
                     LocalAccountDetector.appendLog("⚠️ 切出归档拦截串槽：共享钥匙串真实持有者为「\(actualEmail)」（原推断为「\(guessed)」），已改为存回真实槽位")
                 }
-                _ = vault.write(curData, actualEmail.lowercased())
-                LocalAccountDetector.appendLog("已同步更新原共享槽位凭证: \(actualEmail)")
+                let actualKey = actualEmail.lowercased()
+                if shouldAllowVaultOverwrite(existing: vault.read(actualKey), incoming: curData) {
+                    _ = vault.write(curData, actualKey)
+                    LocalAccountDetector.appendLog("已同步更新原共享槽位凭证: \(actualEmail)")
+                } else {
+                    LocalAccountDetector.appendLog("⚠️ 切出跳过降级覆写：保险箱「\(actualEmail)」已存 Antigravity unified 凭证，拒绝被旧版非 unified 凭证覆盖")
+                }
             } else {
                 LocalAccountDetector.appendLog("⚠️ 共享钥匙串凭证缺少 id_token_email，跳过切出存回以防污染保险箱")
             }
@@ -1464,7 +1473,12 @@ enum CLIAccountManager {
                     profilesRootDir: profilesRootDir,
                     source: CLIActiveState.Source.agyhubSwitch.rawValue
                 )
-                LocalAccountDetector.appendLog("共享钥匙串 (gemini/antigravity) 已从保险箱切换至: \(targetEmail)")
+                let targetIsUnified = isUnifiedCredential(cachedData)
+                let writtenSlot = targetIsUnified ? unifiedActiveAccount : activeAccount
+                LocalAccountDetector.appendLog("共享钥匙串 (\(activeService)/\(writtenSlot)) 已从保险箱切换至: \(targetEmail)")
+                if !targetIsUnified {
+                    LocalAccountDetector.appendLog("⚠️ 「\(targetEmail)」保险箱缓存仍为旧版非 unified 格式，若 Antigravity 2.40+ 退回登录页，请在 App 内重新登录一次以自动升级")
+                }
                 return (true, vault.list())
             }
         }
@@ -1563,6 +1577,15 @@ enum CLIAccountManager {
             return flag
         }
         return (obj["unified"] as? [String: Any]) != nil
+    }
+
+    /// 防止旧版非 unified 凭证（如 agy CLI 独立 token 文件刷新产物）覆盖降级保险箱中已有的 Antigravity v2.40+ unified 凭证
+    static func shouldAllowVaultOverwrite(existing: Data?, incoming: Data) -> Bool {
+        guard let existing = existing else { return true }
+        if isUnifiedCredential(existing) && !isUnifiedCredential(incoming) {
+            return false
+        }
+        return true
     }
 
     static func credentialEmail(_ data: Data) -> String? {
@@ -1723,8 +1746,13 @@ enum CLIAccountManager {
         let path = cliTokenFilePath(homeDir: homeDir)
         if let curData = FileManager.default.contents(atPath: path),
            let curEmail = credentialEmail(curData) {
-            _ = vault.write(curData, curEmail.lowercased())
-            LocalAccountDetector.appendLog("已将 CLI token 文件当前凭证存回槽位: \(curEmail)")
+            let curKey = curEmail.lowercased()
+            if shouldAllowVaultOverwrite(existing: vault.read(curKey), incoming: curData) {
+                _ = vault.write(curData, curKey)
+                LocalAccountDetector.appendLog("已将 CLI token 文件当前凭证存回槽位: \(curEmail)")
+            } else {
+                LocalAccountDetector.appendLog("⚠️ CLI 切出跳过降级覆写：保险箱「\(curEmail)」已存 Antigravity unified 凭证，拒绝被旧版非 unified CLI token 覆盖")
+            }
         }
 
         let targetKey = targetEmail.lowercased()

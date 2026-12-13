@@ -157,6 +157,7 @@ struct AGYHubTestsRunner {
         testUnifiedAndLegacyKeychainSlotReadWriteRouting()
         testDesktopLoginWithDelayedAppStorageFlushDoesNotLatchStaleAccount()
         testUsageProbeRejectsMismatchedCLILogAuth()
+        testUnifiedVaultSlotNotDowngradedByLegacyCredential()
 
         if failures > 0 {
             fputs("\n❌ 共 \(failures) 个断言失败\n", stderr)
@@ -7145,5 +7146,99 @@ for line in sys.stdin:
             ),
             "早于本次探针启动时间的历史日志不应误判为本次串号"
         )
+    }
+
+    static func testUnifiedVaultSlotNotDowngradedByLegacyCredential() {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        let pRoot = "\(home)/.agy-profiles"
+
+        let unifiedBob = "{\"token\":{\"access_token\":\"tok-bob-unified\"},\"auth_method\":\"consumer\",\"unified\":true,\"id_token_email\":\"bob@example.com\"}".data(using: .utf8)!
+        let legacyBob = credentialJSON(email: "bob@example.com", accessToken: "tok-bob-legacy")
+        let unifiedAlice = "{\"token\":{\"access_token\":\"tok-alice-unified\"},\"auth_method\":\"consumer\",\"unified\":true,\"id_token_email\":\"alice@example.com\"}".data(using: .utf8)!
+
+        // 1) switchCLITokenFile：当前 CLI token 文件为旧格式时，不得降级覆盖保险箱中的 unified 凭证
+        let cliMem = MemoryVault()
+        cliMem.slots = [
+            "bob@example.com": unifiedBob,
+            "alice@example.com": unifiedAlice
+        ]
+        let tokenPath = CLIAccountManager.cliTokenFilePath(homeDir: home)
+        try? FileManager.default.createDirectory(
+            atPath: (tokenPath as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true
+        )
+        try? legacyBob.write(to: URL(fileURLWithPath: tokenPath))
+
+        let cliRes = CLIAccountManager.switchCLITokenFile(
+            homeDir: home,
+            targetEmail: "alice@example.com",
+            vault: cliMem.vault
+        )
+        expect(cliRes.switchedImmediately, "CLI 切到已有 unified 缓存的 alice 应成功")
+        expectEqual(cliMem.slots["bob@example.com"], unifiedBob, "switchCLITokenFile 不得用旧格式 CLI token 覆盖降级保险箱中 bob 的 unified 凭证")
+
+        // 2) restoreSharedKeychainFromVault：切出时当前共享钥匙串为旧格式，不得降级覆盖保险箱中的 unified 凭证
+        let switchMem = MemoryVault()
+        switchMem.slots = [
+            "bob@example.com": unifiedBob,
+            "alice@example.com": unifiedAlice
+        ]
+        var sharedData: Data? = legacyBob
+        let sharedStore = CLIAccountManager.SharedCredentialStore(
+            hasActive: { sharedData != nil },
+            read: { sharedData },
+            write: { sharedData = $0; return true }
+        )
+        let restoreRes = CLIAccountManager.restoreSharedKeychainFromVault(
+            homeDir: home,
+            targetEmail: "alice@example.com",
+            currentActiveEmail: "bob@example.com",
+            profilesRootDir: pRoot,
+            vault: switchMem.vault,
+            sharedStore: sharedStore
+        )
+        expect(restoreRes.switchedImmediately, "桌面端切到已有 unified 缓存的 alice 应成功")
+        expectEqual(switchMem.slots["bob@example.com"], unifiedBob, "restoreSharedKeychainFromVault 不得用旧格式共享钥匙串覆盖降级保险箱中 bob 的 unified 凭证")
+        expectEqual(sharedData, unifiedAlice, "共享钥匙串应写入目标账号 alice 的 unified 凭证")
+
+        // 3) captureSharedKeychainOwnerIntoVault：强制刷新捕获到旧格式凭证时，不得降级覆盖保险箱中的 unified 凭证
+        let captureMem = MemoryVault()
+        captureMem.slots = [
+            "bob@example.com": unifiedBob
+        ]
+        var capShared: Data? = legacyBob
+        let capStore = CLIAccountManager.SharedCredentialStore(
+            hasActive: { capShared != nil },
+            read: { capShared },
+            write: { capShared = $0; return true }
+        )
+        CLIAccountManager.captureSharedKeychainOwnerIntoVault(
+            homeDir: home,
+            profilesRootDir: pRoot,
+            vault: captureMem.vault,
+            sharedStore: capStore,
+            keychainModDate: Date(),
+            verifiedSharedEmail: "bob@example.com",
+            forceRefreshExistingSlot: true
+        )
+        expectEqual(captureMem.slots["bob@example.com"], unifiedBob, "captureSharedKeychainOwnerIntoVault 不得用旧格式凭证覆盖降级保险箱中 bob 的 unified 凭证")
+
+        // 4) 保险箱为空或已有旧格式时，仍允许正常写入 unified 凭证（向上升级）
+        let upgradeMem = MemoryVault()
+        upgradeMem.slots = [
+            "bob@example.com": legacyBob
+        ]
+        capShared = unifiedBob
+        CLIAccountManager.captureSharedKeychainOwnerIntoVault(
+            homeDir: home,
+            profilesRootDir: pRoot,
+            vault: upgradeMem.vault,
+            sharedStore: capStore,
+            keychainModDate: Date(),
+            verifiedSharedEmail: "bob@example.com",
+            forceRefreshExistingSlot: true
+        )
+        expectEqual(upgradeMem.slots["bob@example.com"], unifiedBob, "保险箱原为旧格式时，必须允许被新版 unified 凭证向上升级")
     }
 }
