@@ -158,6 +158,10 @@ struct AGYHubTestsRunner {
         testDesktopLoginWithDelayedAppStorageFlushDoesNotLatchStaleAccount()
         testUsageProbeRejectsMismatchedCLILogAuth()
         testUnifiedVaultSlotNotDowngradedByLegacyCredential()
+        testUsageProbeUsesNonInteractiveUsageSubcommandWhenSupported()
+        testFetchActiveSlotQuotaInvokesUsageSubcommandAndHandlesNetworkEOF()
+        testSlotMismatchEntersCooldownPreventingTightRetryLoop()
+        testDetectLatestLogAuthPreFiltersLargeLogDirectoryWithoutFullStat()
 
         if failures > 0 {
             fputs("\n❌ 共 \(failures) 个断言失败\n", stderr)
@@ -1102,19 +1106,19 @@ struct AGYHubTestsRunner {
         let now = Date(timeIntervalSince1970: 1700000000)
         expect(
             !AccountQuotaManager.shouldAttemptQuotaFetch(
-                lastSuccess: now.addingTimeInterval(-120),
+                lastSuccess: now.addingTimeInterval(-300),
                 lastFailure: nil,
                 now: now
             ),
-            "自动刷新成功后 180 秒内必须冷却，避免频繁拉起 CLI 进程"
+            "自动刷新成功后 600 秒内必须冷却，避免频繁拉起 CLI 进程"
         )
         expect(
             AccountQuotaManager.shouldAttemptQuotaFetch(
-                lastSuccess: now.addingTimeInterval(-190),
+                lastSuccess: now.addingTimeInterval(-610),
                 lastFailure: nil,
                 now: now
             ),
-            "超过 180 秒冷却窗口后应允许下次自动刷新"
+            "超过 600 秒冷却窗口后应允许下次自动刷新"
         )
         expect(
             !AccountQuotaManager.shouldAttemptQuotaFetch(
@@ -3843,12 +3847,12 @@ for line in sys.stdin:
             "弹窗可见时 FSEvents 在防抖后应立即触发刷新"
         )
         expect(
-            !PollingSchedulePolicy.shouldAttemptFSEventFetch(lastTriggeredAt: now.addingTimeInterval(-1.0), isDashboardVisible: false, now: now),
-            "弹窗隐藏时 FSEvents 1 秒内不得重复触发快照，防止后台高频空转"
+            !PollingSchedulePolicy.shouldAttemptFSEventFetch(lastTriggeredAt: now.addingTimeInterval(-5.0), isDashboardVisible: false, now: now),
+            "弹窗隐藏时 FSEvents 10 秒内不得重复触发快照，防止后台高频空转"
         )
         expect(
-            PollingSchedulePolicy.shouldAttemptFSEventFetch(lastTriggeredAt: now.addingTimeInterval(-5.0), isDashboardVisible: false, now: now),
-            "弹窗隐藏且超过最小间隔后应允许 FSEvents 增量同步"
+            PollingSchedulePolicy.shouldAttemptFSEventFetch(lastTriggeredAt: now.addingTimeInterval(-11.0), isDashboardVisible: false, now: now),
+            "弹窗隐藏且超过 10 秒节流间隔后应允许 FSEvents 增量同步"
         )
 
         expect(
@@ -6880,7 +6884,7 @@ for line in sys.stdin:
         expect(thirdTry, "成功验证版本后应命中缓存返回 true")
         expectEqual(versionCalls, 2, "成功版本应被缓存，无需重复拉起 --version")
 
-        // 5 小时窗口跨过 resetTime 后，即使在 180s 成功冷却期内也应允许自动刷新
+        // 5 小时窗口跨过 resetTime 后，即使在 600s 成功冷却期内也应允许自动刷新
         let resetAt = Date(timeIntervalSince1970: 1_700_000_100)
         let lastSuccess = Date(timeIntervalSince1970: 1_700_000_050)
         let nowAfterReset = Date(timeIntervalSince1970: 1_700_000_120)
@@ -6901,7 +6905,7 @@ for line in sys.stdin:
                 force: false,
                 now: nowAfterReset
             ),
-            "5h 额度已过重置时间且缓存早于重置时间，应立即允许自动刷新而非傻等 180s 冷却"
+            "5h 额度已过重置时间且缓存早于重置时间，应立即允许自动刷新而非傻等 600s 冷却"
         )
         expect(
             !AccountQuotaManager.shouldAttemptQuotaFetch(
@@ -7240,5 +7244,292 @@ for line in sys.stdin:
             forceRefreshExistingSlot: true
         )
         expectEqual(upgradeMem.slots["bob@example.com"], unifiedBob, "保险箱原为旧格式时，必须允许被新版 unified 凭证向上升级")
+    }
+
+    static func testUsageProbeUsesNonInteractiveUsageSubcommandWhenSupported() {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+
+        let binDir = "\(home)/.local/bin"
+        try? FileManager.default.createDirectory(atPath: binDir, withIntermediateDirectories: true)
+        let agyPath = "\(binDir)/agy"
+        FileManager.default.createFile(atPath: agyPath, contents: Data("#!/bin/sh\necho 1.5.29\n".utf8), attributes: [.posixPermissions: 0o755])
+
+        AccountQuotaManager.resetVersionCheckCacheForTesting()
+        var recordedInvocations: [[String]] = []
+        let capSupported = AccountQuotaManager.resolveCLIProbeCapability(
+            agyPath: agyPath,
+            homeDir: home,
+            runCommand: { _, args, _ in
+                recordedInvocations.append(args)
+                if args == ["--version"] {
+                    return (0, Data("1.5.29\n".utf8), Data())
+                }
+                if args == ["usage", "--help"] {
+                    return (0, Data(), Data("Usage: agy usage [flags]\n\nShow account quota usage\n".utf8))
+                }
+                return (1, Data(), Data())
+            }
+        )
+        expect(capSupported.isSupportedVersion, "1.5.29 应满足最低版本要求")
+        expect(capSupported.supportsUsageSubcommand, "agy usage --help 输出 Usage: agy usage 时必须启用非交互 usage 子命令")
+        expectEqual(
+            AccountQuotaManager.buildUsageProbeArguments(supportsUsageSubcommand: capSupported.supportsUsageSubcommand),
+            ["usage", "--json"],
+            "支持 usage 子命令时必须使用 usage --json，避免 -p /usage 在网络 EOF 时触发浏览器 OAuth 弹窗"
+        )
+        expectEqual(recordedInvocations.count, 2, "首次能力探测应依次检查 --version 与 usage --help")
+
+        // 命中缓存后不应重复拉起子进程
+        let capCached = AccountQuotaManager.resolveCLIProbeCapability(
+            agyPath: agyPath,
+            homeDir: home,
+            runCommand: { _, args, _ in
+                recordedInvocations.append(args)
+                return (1, Data(), Data())
+            }
+        )
+        expectEqual(capCached, capSupported, "同路径与同 modDate 应命中能力缓存")
+        expectEqual(recordedInvocations.count, 2, "命中能力缓存时不得重复执行 CLI 探测")
+
+        // 老版本 CLI 无 usage 子命令时应安全回退 -p /usage
+        AccountQuotaManager.resetVersionCheckCacheForTesting()
+        let capLegacy = AccountQuotaManager.resolveCLIProbeCapability(
+            agyPath: agyPath,
+            homeDir: home,
+            runCommand: { _, args, _ in
+                if args == ["--version"] {
+                    return (0, Data("1.2.0\n".utf8), Data())
+                }
+                if args == ["usage", "--help"] {
+                    return (0, Data(), Data("Usage of agy:\n  -p  Short alias for --print\n".utf8))
+                }
+                return (1, Data(), Data())
+            }
+        )
+        expect(capLegacy.isSupportedVersion, "1.2.0 仍满足最低版本要求")
+        expect(!capLegacy.supportsUsageSubcommand, "usage --help 返回顶层 Usage of agy 时应识别为不支持 usage 子命令")
+        expectEqual(
+            AccountQuotaManager.buildUsageProbeArguments(supportsUsageSubcommand: capLegacy.supportsUsageSubcommand),
+            ["-p", "/usage", "--output-format", "json", "--print-timeout", "\(AccountQuotaManager.usagePrintTimeoutSeconds)s"],
+            "不支持 usage 子命令的旧版本应保持 -p /usage 回退路径"
+        )
+
+        // usage --help 瞬时超时 (exitCode < 0) 不得把 supportsUsageSubcommand=false 锁死在缓存中
+        AccountQuotaManager.resetVersionCheckCacheForTesting()
+        var helpAttempts = 0
+        let transientHelpFail = AccountQuotaManager.resolveCLIProbeCapability(
+            agyPath: agyPath,
+            homeDir: home,
+            runCommand: { _, args, _ in
+                if args == ["--version"] {
+                    return (0, Data("1.5.29\n".utf8), Data())
+                }
+                helpAttempts += 1
+                return (-1, Data(), Data("timeout".utf8))
+            }
+        )
+        expect(transientHelpFail.isSupportedVersion, "版本正常时仍应放行")
+        expect(!transientHelpFail.supportsUsageSubcommand, "help 超时当次应保守回退")
+
+        let recoveredHelp = AccountQuotaManager.resolveCLIProbeCapability(
+            agyPath: agyPath,
+            homeDir: home,
+            runCommand: { _, args, _ in
+                if args == ["--version"] {
+                    return (0, Data("1.5.29\n".utf8), Data())
+                }
+                helpAttempts += 1
+                return (0, Data(), Data("Usage: agy usage [flags]\n".utf8))
+            }
+        )
+        expect(recoveredHelp.supportsUsageSubcommand, "help 瞬时失败不得被永久缓存，恢复后应立即升级为 usage --json")
+        expectEqual(helpAttempts, 2, "help 瞬时失败后第二次应重新探测 usage --help")
+    }
+
+    static func testFetchActiveSlotQuotaInvokesUsageSubcommandAndHandlesNetworkEOF() {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+
+        let binDir = "\(home)/bin"
+        try? FileManager.default.createDirectory(atPath: binDir, withIntermediateDirectories: true)
+        let mockAgy = "\(binDir)/agy"
+        let argvLog = "\(home)/agy_argv.log"
+        let modeFile = "\(home)/agy_mode"
+
+        let script = """
+        #!/bin/sh
+        echo "$*" >> "\(argvLog)"
+        if [ "$1" = "--version" ]; then
+          echo "1.5.29"
+          exit 0
+        fi
+        if [ "$1" = "usage" ] && [ "$2" = "--help" ]; then
+          echo "Usage: agy usage [flags]" >&2
+          exit 0
+        fi
+        if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+          MODE=$(cat "\(modeFile)" 2>/dev/null || echo "ok")
+          if [ "$MODE" = "eof" ]; then
+            echo 'Error: retrieving quota summary: failed to get load code assist response: Post "https://oauth2.googleapis.com/token": EOF' >&2
+            exit 1
+          fi
+          if [ "$MODE" = "unauth" ]; then
+            echo 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.' >&2
+            exit 1
+          fi
+          echo '{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.88,"reset_time":"2099-01-08T00:00:00Z"}]}]}}}'
+          exit 0
+        fi
+        echo "unexpected args: $*" >&2
+        exit 99
+        """
+        FileManager.default.createFile(atPath: mockAgy, contents: Data(script.utf8), attributes: [.posixPermissions: 0o755])
+        AccountQuotaManager.resetVersionCheckCacheForTesting()
+
+        let sem = DispatchSemaphore(value: 0)
+        var okRes: AccountQuotaManager.QuotaFetchResult = .failed
+        var eofRes: AccountQuotaManager.QuotaFetchResult = .authRequired
+        var unauthRes: AccountQuotaManager.QuotaFetchResult = .failed
+
+        Task {
+            try? "ok".write(toFile: modeFile, atomically: true, encoding: .utf8)
+            okRes = await AccountQuotaManager.fetchActiveSlotQuota(
+                target: .activeApp,
+                email: "alice@example.com",
+                tier: nil,
+                homeDir: home,
+                resolveBinary: { _ in mockAgy },
+                resolveSlotOwner: { _, _ in "alice@example.com" }
+            )
+
+            try? "eof".write(toFile: modeFile, atomically: true, encoding: .utf8)
+            eofRes = await AccountQuotaManager.fetchActiveSlotQuota(
+                target: .activeApp,
+                email: "alice@example.com",
+                tier: nil,
+                homeDir: home,
+                resolveBinary: { _ in mockAgy },
+                resolveSlotOwner: { _, _ in "alice@example.com" }
+            )
+
+            try? "unauth".write(toFile: modeFile, atomically: true, encoding: .utf8)
+            unauthRes = await AccountQuotaManager.fetchActiveSlotQuota(
+                target: .activeApp,
+                email: "alice@example.com",
+                tier: nil,
+                homeDir: home,
+                resolveBinary: { _ in mockAgy },
+                resolveSlotOwner: { _, _ in "alice@example.com" }
+            )
+            sem.signal()
+        }
+        sem.wait()
+
+        if case .success(let summary) = okRes {
+            expectEqual(summary.geminiQuota?.percentage, 88, "usage --json 成功时应正确解析额度")
+        } else {
+            expect(false, "mock agy usage --json 应返回 .success，实际: \(okRes)")
+        }
+        expectEqual(eofRes, .failed, "usage --json 遇到网络 EOF 应返回 .failed，不得误判为 .authRequired 或拉起浏览器")
+        expectEqual(unauthRes, .authRequired, "usage --json 提示未登录时应返回 .authRequired")
+
+        let loggedLines = (try? String(contentsOfFile: argvLog, encoding: .utf8)) ?? ""
+        expect(loggedLines.contains("usage --json"), "实际子进程调用必须走 usage --json")
+        expect(!loggedLines.contains("-p /usage"), "支持 usage 子命令时绝不能调用会触发交互 OAuth 的 -p /usage")
+    }
+
+    static func testSlotMismatchEntersCooldownPreventingTightRetryLoop() {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+
+        let bobQuotaJSON = Data(#"{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.77,"reset_time":"2099-01-08T00:00:00Z"}]}]}}}"#.utf8)
+        let suite = "com.antigravity.agyhub.tests.slotmismatchcooldown.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        MainActor.assumeIsolated {
+            let store = AGYHubStore(startMonitoring: false, userDefaults: defaults, homeDir: home)
+            store.profiles = [
+                AGYProfile(name: "alice@example.com", email: "alice@example.com", userDataDir: "")
+            ]
+            store.expectedAppEmail = "alice@example.com"
+            store.appStorageEmail = "alice@example.com"
+            store.isCLIIndependentMode = false
+
+            var probeCount = 0
+            var ownerDuringProbe = "alice@example.com"
+            store.quotaSlotOwnerResolver = { _, _ in ownerDuringProbe }
+            store.quotaProbeRunner = { _, _, _, _ in
+                probeCount += 1
+                ownerDuringProbe = "bob@example.com"
+                return (0, bobQuotaJSON, Data())
+            }
+
+            @MainActor func waitForIdle() {
+                let deadline = Date().addingTimeInterval(2.0)
+                while !store.fetchingQuotaEmails.isEmpty && Date() < deadline {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                }
+            }
+
+            store.refreshQuotasIfNeeded(force: false)
+            waitForIdle()
+            expectEqual(probeCount, 1, "首次探测应执行 1 次并因槽位不匹配返回 .slotMismatch")
+
+            // 模拟 3 秒后下一次常规轮询：必须处于冷却窗口内，禁止立即重试造成死循环
+            ownerDuringProbe = "alice@example.com"
+            store.refreshQuotasIfNeeded(force: false)
+            waitForIdle()
+            expectEqual(probeCount, 1, ".slotMismatch 后必须进入失败冷却窗口，常规轮询不得立即重复拉起 agy")
+
+            // 手动强制刷新仍应允许立即触发
+            ownerDuringProbe = "alice@example.com"
+            store.refreshQuotasIfNeeded(force: true)
+            waitForIdle()
+            expectEqual(probeCount, 2, "用户显式强制刷新时仍应绕过 .slotMismatch 冷却")
+            store.shutdownBackgroundWorkers()
+        }
+    }
+
+    static func testDetectLatestLogAuthPreFiltersLargeLogDirectoryWithoutFullStat() {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+
+        let cliDir = "\(home)/.gemini/antigravity-cli"
+        let logDir = "\(cliDir)/log"
+        let fm = FileManager.default
+
+        // 构造 220 个历史时间戳日志 + 1 个最新 keyring 登录日志 + 1 个最新文件 token 日志（被 cli.log 软链指向）
+        var names: [String] = []
+        for i in 0..<220 {
+            let name = String(format: "cli-20261101_%06d.log", i)
+            names.append(name)
+            let path = "\(logDir)/\(name)"
+            let content = "I1101 00:00:01.000000 1 server_oauth.go:314] applyAuthResult: email=old@example.com, authMethod=consumer\n"
+            try? content.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+        let freshName = "cli-20261216_150000.log"
+        names.append(freshName)
+        let freshPath = "\(logDir)/\(freshName)"
+        let freshContent = "I1216 15:00:00.100000 1 server_oauth.go:314] applyAuthResult: email=fresh@example.com, authMethod=consumer\n"
+        try? freshContent.write(toFile: freshPath, atomically: true, encoding: .utf8)
+
+        let fileTokenName = "cli-20261216_150010.log"
+        names.append(fileTokenName)
+        let fileTokenPath = "\(logDir)/\(fileTokenName)"
+        let fileTokenContent = """
+        I1216 15:00:10.000000 1 auth.go:100] Using file-based token storage
+        I1216 15:00:10.100000 1 server_oauth.go:314] applyAuthResult: email=isolated@example.com, authMethod=consumer
+        """
+        try? fileTokenContent.write(toFile: fileTokenPath, atomically: true, encoding: .utf8)
+        try? fm.createSymbolicLink(atPath: "\(cliDir)/cli.log", withDestinationPath: "log/\(fileTokenName)")
+
+        let selected = CLIAccountManager.selectCandidateCLILogFilenames(names, maxTimestamped: 16)
+        expect(selected.count <= 16, "大日志目录下预筛选候选数必须有界 (<=16)，避免对上万文件全量 stat")
+        expect(selected.contains(freshName), "预筛选必须保留最新时间戳日志 \(freshName)")
+
+        let auth = CLIAccountManager.detectLatestLogAuth(homeDir: home)
+        expectEqual(auth?.email, "fresh@example.com", "即使目录存在 200+ 历史日志且 cli.log 指向文件 token 模式，也必须精准命中 fresh@example.com")
     }
 }

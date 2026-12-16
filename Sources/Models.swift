@@ -138,7 +138,7 @@ enum PollingSchedulePolicy {
     static let hiddenActiveFallbackInterval: Double = 15.0
     static let hiddenIdleFallbackInterval: Double = 60.0
     static let minimumRefreshInterval: Double = 0.2
-    static let hiddenFSEventThrottleInterval: Double = 4.0
+    static let hiddenFSEventThrottleInterval: Double = 10.0
     static let visibleCLIStateRefreshInterval: Double = 10.0
     static let hiddenCLIStateRefreshInterval: Double = 30.0
 

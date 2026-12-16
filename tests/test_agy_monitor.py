@@ -280,6 +280,70 @@ class AgyMonitorSubagentTests(unittest.TestCase):
         self.assertEqual(len(existing_top), 15)
         self.assertEqual(existing_top[0]["subagent_count"], 20)
 
+    def test_prunes_idle_historical_subagents_of_unselected_roots_before_inspect(self) -> None:
+        # 2 个最近顶层会话（recent-1 带 1 个子代理 + 1 个孙代理）
+        r1 = "r0000001-0000-0000-0000-000000000001"
+        r2 = "r0000002-0000-0000-0000-000000000002"
+        r1_child = "c0000001-0000-0000-0000-000000000001"
+        r1_grand = "g0000001-0000-0000-0000-000000000001"
+        self._insert_summary(r1, "Recent 1", 9000)
+        self._insert_summary(r2, "Recent 2", 8900)
+        self._insert_summary(r1_child, "", 9001, agent_name="worker-1", parent_id=r1, depth=1)
+        self._insert_summary(r1_grand, "", 9002, agent_name="worker-grand", parent_id=r1_child, depth=2)
+
+        # 1 个老顶层会话带 1 个仍在运行中的子代理（必须保留其祖先链）
+        active_old_root = "a0000001-0000-0000-0000-000000000001"
+        active_old_child = "a0000002-0000-0000-0000-000000000002"
+        self._insert_summary(active_old_root, "Active Old Root", 1000)
+        self._insert_summary(
+            active_old_child,
+            "",
+            1001,
+            status="CASCADE_RUN_STATUS_RUNNING",
+            not_fully_idle=1,
+            agent_name="live-worker",
+            parent_id=active_old_root,
+            depth=1,
+        )
+
+        # 10 个老旧空闲顶层会话，各挂 4 个空闲历史子代理（共 40 个不应被 inspect_session 扫盘）
+        for i in range(10):
+            old_root = f"x0000000-0000-0000-0000-{i:012d}"
+            self._insert_summary(old_root, f"Old Root {i}", 500 - i)
+            for j in range(4):
+                old_child = f"y{i:07d}-0000-0000-0000-{j:012d}"
+                self._insert_summary(old_child, "", 600 - i * 10 - j, agent_name=f"old-{i}-{j}", parent_id=old_root, depth=1)
+
+        for uid in (r1, r2, r1_child, r1_grand, active_old_root, active_old_child):
+            _write_transcript(
+                self.brain_dir,
+                uid,
+                [{"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": "2026-11-14T00:00:01Z", "input_tokens": 10, "output_tokens": 10}],
+            )
+
+        inspected_ids: list[str] = []
+        orig_inspect = agy_monitor.inspect_session
+
+        def spy_inspect(uuid_str: str, *args, **kwargs):
+            inspected_ids.append(uuid_str)
+            return orig_inspect(uuid_str, *args, **kwargs)
+
+        agy_monitor.inspect_session = spy_inspect
+        try:
+            sessions = agy_monitor.load_conversations(include_steps=True, data_dir=self.base_dir, limit=2, include_cli=False)
+        finally:
+            agy_monitor.inspect_session = orig_inspect
+
+        returned_ids = [s["uuid"] for s in sessions]
+        self.assertEqual(returned_ids, [active_old_root, r1])
+        self.assertEqual(sessions[0]["active_subagent_count"], 1)
+        self.assertEqual(sessions[1]["subagent_count"], 2)
+        self.assertLessEqual(
+            len(inspected_ids),
+            6,
+            f"未入选顶层会话的 40 个空闲历史子代理不得进入 inspect_session，实际调用了 {len(inspected_ids)} 次",
+        )
+
 class AgyMonitorUsageAnalyticsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="agy_mon_usage_")
@@ -1469,6 +1533,44 @@ class AgyMonitorPerfCacheAndDaemonTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=3)
+
+    def test_daemon_coalesces_inspect_cache_disk_writes_and_flushes_on_exit(self) -> None:
+        cid = "e6000000-0000-0000-0000-000000000001"
+        t1 = (datetime.now(timezone.utc) - timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._insert_summary(cid, "Active Write", 4000, status="CASCADE_RUN_STATUS_RUNNING", not_fully_idle=1)
+        _write_transcript(
+            self.brain_dir,
+            cid,
+            [{"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": t1, "input_tokens": 10, "output_tokens": 10}],
+        )
+
+        write_calls = 0
+        orig_atomic = agy_monitor._atomic_write_json
+
+        def counting_atomic(path: str, payload: dict) -> bool:
+            nonlocal write_calls
+            if os.path.abspath(path) == os.path.abspath(self.inspect_cache_path):
+                write_calls += 1
+            return orig_atomic(path, payload)
+
+        with mock.patch.object(agy_monitor, "_atomic_write_json", side_effect=counting_atomic):
+            agy_monitor._set_daemon_cache_mode(True)
+            try:
+                # 连续 3 次会话变更并触发 snapshot：daemon 模式下应合并写盘，30s 窗口内至多写盘 1 次
+                for step in range(1, 4):
+                    _write_transcript(
+                        self.brain_dir,
+                        cid,
+                        [{"step_index": step, "type": "PLANNER_RESPONSE", "created_at": t1, "input_tokens": 10 * step, "output_tokens": 5 * step}],
+                    )
+                    agy_monitor.handle_daemon_request({"id": step, "cmd": "snapshot"}, default_data_dir=self.base_dir)
+                self.assertLessEqual(write_calls, 1, f"daemon 模式下 30s 窗口内不得每次变更都重写 4MB 缓存，实际写盘 {write_calls} 次")
+            finally:
+                agy_monitor._flush_pending_inspect_caches()
+                agy_monitor._set_daemon_cache_mode(False)
+
+        self.assertTrue(os.path.exists(self.inspect_cache_path), "daemon 退出刷盘后磁盘缓存文件必须存在")
+        self.assertGreaterEqual(write_calls, 1, "退出刷盘必须把脏缓存落盘")
 
 class AgyMonitorI18nGuardrailTests(unittest.TestCase):
     def test_english_mode_backend_and_swift_guardrail_zero_cjk(self) -> None:

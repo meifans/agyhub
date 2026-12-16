@@ -97,7 +97,8 @@ def _atomic_write_json(path: str, payload: dict) -> bool:
         parent = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent, exist_ok=True)
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+            # 使用 json.dumps 走 CPython C 加速编码器，避免 json.dump 逐块回调 Python 层拖慢大缓存落盘
+            f.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
         os.replace(tmp_path, path)
         return True
     except Exception:
@@ -140,7 +141,36 @@ def _get_inspect_cache(cache_path: str | None = None) -> tuple[dict, str, bool]:
     _INSPECT_MEM_CACHE[resolved] = {"disk_sig": disk_sig, "data": data}
     return data, resolved, needs_rebuild
 
-def _save_inspect_cache(resolved_path: str, cache: dict) -> None:
+_DAEMON_CACHE_MODE: bool = False
+_DAEMON_CACHE_FLUSH_INTERVAL: float = 30.0
+_PENDING_INSPECT_CACHES: dict[str, dict] = {}
+_LAST_CACHE_FLUSH_TS: dict[str, float] = {}
+
+
+def _set_daemon_cache_mode(enabled: bool) -> None:
+    """切换常驻 daemon 模式的磁盘缓存合并刷盘策略，避免活跃会话每秒写盘。"""
+    global _DAEMON_CACHE_MODE
+    _DAEMON_CACHE_MODE = bool(enabled)
+    if not _DAEMON_CACHE_MODE:
+        _PENDING_INSPECT_CACHES.clear()
+        _LAST_CACHE_FLUSH_TS.clear()
+
+
+def _flush_pending_inspect_caches() -> None:
+    """将 daemon 模式下暂存的脏内存缓存立即原子落盘。"""
+    for resolved_path, cache in list(_PENDING_INSPECT_CACHES.items()):
+        _save_inspect_cache(resolved_path, cache, force_flush=True)
+    _PENDING_INSPECT_CACHES.clear()
+
+
+def _save_inspect_cache(resolved_path: str, cache: dict, force_flush: bool = False) -> None:
+
+    if _DAEMON_CACHE_MODE and not force_flush:
+        now_mono = time.monotonic()
+        last_ts = _LAST_CACHE_FLUSH_TS.get(resolved_path)
+        if last_ts is not None and (now_mono - last_ts) < _DAEMON_CACHE_FLUSH_INTERVAL:
+            _PENDING_INSPECT_CACHES[resolved_path] = cache
+            return
 
     sessions = cache.get("sessions")
     if isinstance(sessions, dict) and len(sessions) > 1000:
@@ -157,6 +187,9 @@ def _save_inspect_cache(resolved_path: str, cache: dict) -> None:
             "disk_sig": _file_stat_sig(resolved_path),
             "data": cache,
         }
+        if _DAEMON_CACHE_MODE:
+            _LAST_CACHE_FLUSH_TS[resolved_path] = time.monotonic()
+            _PENDING_INSPECT_CACHES.pop(resolved_path, None)
 
 def _get_rate_regime(now: datetime | None = None) -> list[bool]:
 
@@ -1216,13 +1249,22 @@ def _load_conversations_from_dir(
                 """
             )
             child_rows = cur.fetchall()
+            child_by_id = {r[0]: r for r in child_rows}
             missing_active_parents = set()
             for r in child_rows:
                 cid, _, status, idle_flag, _, pid, _ = r
-                rows_by_id.setdefault(cid, r)
                 is_child_running = _is_cascade_running(status, idle_flag)
-                if is_child_running and pid and pid not in rows_by_id:
-                    missing_active_parents.add(pid)
+                if is_child_running:
+                    rows_by_id.setdefault(cid, r)
+                    pid_clean = str(pid or "").strip()
+                    if pid_clean and pid_clean not in rows_by_id:
+                        if pid_clean in child_by_id:
+                            rows_by_id.setdefault(pid_clean, child_by_id[pid_clean])
+                            gp = str(child_by_id[pid_clean][5] or "").strip()
+                            if gp and gp not in rows_by_id:
+                                missing_active_parents.add(gp)
+                        else:
+                            missing_active_parents.add(pid_clean)
 
             while missing_active_parents:
                 placeholders = ",".join("?" for _ in missing_active_parents)
@@ -1242,8 +1284,28 @@ def _load_conversations_from_dir(
                     if pid and pid not in rows_by_id:
                         missing_active_parents.add(pid)
 
+            kept_roots = {cid for cid, r in rows_by_id.items() if not str(r[5] or "").strip()}
+            preloaded_descs: dict[str, dict[str, dict]] = {
+                rid: _read_subagent_descriptors(brain_dir, rid) for rid in kept_roots
+            }
+            desc_child_ids = {sub_id for descs in preloaded_descs.values() for sub_id in descs}
+            parent_lookup: dict[str, str] = {
+                cid: str(r[5] or "").strip() for cid, r in rows_by_id.items()
+            }
+            for r in child_rows:
+                parent_lookup.setdefault(r[0], str(r[5] or "").strip())
+
+            # 仅保留归属已入选顶层会话的子/孙会话，避免对未入选老会话的数百个历史子代理做全量 inspect_session
+            for r in child_rows:
+                cid = r[0]
+                if cid in rows_by_id:
+                    continue
+                if cid in desc_child_ids or _resolve_root_parent(cid, parent_lookup) in kept_roots:
+                    rows_by_id[cid] = r
+
             rows = list(rows_by_id.values())
         else:
+            preloaded_descs = {}
             cur.execute(
                 """
                 SELECT conversation_id, title, status, not_fully_idle, last_modified_time, '' AS parent_id, '' AS agent_name
@@ -1258,10 +1320,11 @@ def _load_conversations_from_dir(
     except Exception:
         return []
 
-    descriptor_cache: dict[str, dict[str, dict]] = {}
+    descriptor_cache: dict[str, dict[str, dict]] = dict(preloaded_descs)
     root_ids = {r[0] for r in rows if not str(r[5] or "").strip()}
     for rid in root_ids:
-        descriptor_cache[rid] = _read_subagent_descriptors(brain_dir, rid)
+        if rid not in descriptor_cache:
+            descriptor_cache[rid] = _read_subagent_descriptors(brain_dir, rid)
 
     cache_disabled = _is_cache_disabled()
     standalone_cache = (not cache_disabled) and (_inspect_cache is None)
@@ -3204,39 +3267,44 @@ def run_daemon(
     default_days: int = 30,
 ) -> int:
 
-    while True:
-        try:
-            raw_line = sys.stdin.readline()
-        except KeyboardInterrupt:
-            break
-        if raw_line == "":
-            break
-        line = raw_line.strip()
-        if not line:
-            continue
+    _set_daemon_cache_mode(True)
+    try:
+        while True:
+            try:
+                raw_line = sys.stdin.readline()
+            except KeyboardInterrupt:
+                break
+            if raw_line == "":
+                break
+            line = raw_line.strip()
+            if not line:
+                continue
 
-        req_id = None
-        try:
-            req = json.loads(line)
-            if not isinstance(req, dict):
-                resp = {"id": None, "ok": False, "error": "request must be a JSON object"}
-            else:
-                req_id = req.get("id")
-                resp = handle_daemon_request(
-                    req,
-                    default_target=default_target,
-                    default_data_dir=default_data_dir,
-                    default_anchor_path=default_anchor_path,
-                    default_days=default_days,
-                )
-        except Exception as exc:
-            resp = {"id": req_id, "ok": False, "error": str(exc)}
+            req_id = None
+            try:
+                req = json.loads(line)
+                if not isinstance(req, dict):
+                    resp = {"id": None, "ok": False, "error": "request must be a JSON object"}
+                else:
+                    req_id = req.get("id")
+                    resp = handle_daemon_request(
+                        req,
+                        default_target=default_target,
+                        default_data_dir=default_data_dir,
+                        default_anchor_path=default_anchor_path,
+                        default_days=default_days,
+                    )
+            except Exception as exc:
+                resp = {"id": req_id, "ok": False, "error": str(exc)}
 
-        try:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-        except BrokenPipeError:
-            break
+            try:
+                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+            except BrokenPipeError:
+                break
+    finally:
+        _flush_pending_inspect_caches()
+        _set_daemon_cache_mode(False)
     return 0
 
 def render_rich_overview(sessions: list) -> Panel:

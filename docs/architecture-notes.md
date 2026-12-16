@@ -39,9 +39,9 @@
 - **切号写入核验**：捕获入库与写回共享钥匙串前，必须核对载荷内置 `id_token_email` 与目标槽位一致，且切号回写前先将共享钥匙串当前最新凭证按内置真实邮箱存回对应槽位，杜绝串槽毒化。
 
 ### 2.2 双窗配额探针、单行卡片与切号缓存保留
-- **官方 `/usage` 命令行探针与分组解析**：彻底移除 Google 内部接口直连、`User-Agent` 伪装与直接 OAuth Token 刷新；通过经版本门禁（`agy >= 1.1.11`，按二进制路径与 `mtime` 缓存校验结果）的官方只读零消耗命令 `agy -p "/usage" --output-format json --print-timeout 20s`（禁用 `AGY_CLI_DISABLE_AUTO_UPDATE` 并剥离 `GEMINI_API_KEY`）解析 `command.data.groups`（`num_turns == 0` 且 `status == "SUCCESS"`）。匹配分组时 `"Gemini Models"` 描述文本里含 `"Gemini 4 Argon"` 不应误拆，仅独立 Argon 组名/`id` 拆分为 Argon（Claude/GPT `3p-weekly` / `3p-5h` 不混入 Gemini）。同时解析周度（`weekly`）与 5 小时滑动窗口（`5h`）配额：`Ultra` 账号配额共享统一仅展示 Gemini，普通/Pro 账号分别展示 Gemini 与 Argon；5 小时剩余容量通过账号名称背景容量条及紧凑百分比/倒计时呈现。
+- **官方 `/usage` 命令行探针与分组解析**：彻底移除 Google 内部接口直连、`User-Agent` 伪装与直接 OAuth Token 刷新；通过经版本与子命令能力门禁（`agy >= 1.1.11`，按二进制路径与 `mtime` 缓存校验结果）的官方无交互只读命令 `agy usage --json`（旧版无 `usage` 子命令时回退 `agy -p "/usage" --output-format json --print-timeout 35s`，禁用 `AGY_CLI_DISABLE_AUTO_UPDATE` 并剥离 `GEMINI_API_KEY`，杜绝网络 `EOF` 时触发交互式浏览器 OAuth 弹窗）解析 `command.data.groups`（`num_turns == 0` 且 `status == "SUCCESS"`）。匹配分组时 `"Gemini Models"` 描述文本里含 `"Gemini 4 Argon"` 不应误拆，仅独立 Argon 组名/`id` 拆分为 Argon（Claude/GPT `3p-weekly` / `3p-5h` 不混入 Gemini）。同时解析周度（`weekly`）与 5 小时滑动窗口（`5h`）配额：`Ultra` 账号配额共享统一仅展示 Gemini，普通/Pro 账号分别展示 Gemini 与 Argon；5 小时剩余容量通过账号名称背景容量条及紧凑百分比/倒计时呈现。
 - **单行账号摘要与浮层切号列表**：主面板账号区收敛为单行卡片（内嵌 `App | CLI` 切换标签、带 5h 背景容量条的当前账号名、7 天周度胶囊与`切换`触发按钮）；点击`切换`才在根坐标遮罩之上弹出账号列表浮层，选中即直切并收起，点击外部区域、右上角关闭叉号或 `Esc` 即关闭。
-- **活跃槽位隔离探测与切号缓存保留**：仅针对当前活跃的 App 槽位（剥离 `SSH_*`）与独立 CLI 槽位（`SSH_CLIENT=1`）执行探针，同邮箱或非独立模式自动去重；自动刷新冷却 `180s`、失败退避 `300s`，切号或手动刷新立即触发。成功结果原子持久化至 `~/.agy-profiles/quota_cache.json`（`0600`），被切走的备用账号停止后台查询并完整保留切换前的配额与状态，切回后自动恢复最新探测。
+- **活跃槽位隔离探测与切号缓存保留**：仅针对当前活跃的 App 槽位（剥离 `SSH_*`）与独立 CLI 槽位（`SSH_CLIENT=1`）执行探针，同邮箱或非独立模式自动去重；自动刷新冷却 `600s`、失败/槽位不匹配退避 `300s`，切号或手动刷新立即触发。成功结果原子持久化至 `~/.agy-profiles/quota_cache.json`（`0600`），被切走的备用账号停止后台查询并完整保留切换前的配额与状态，切回后自动恢复最新探测。
 
 ---
 

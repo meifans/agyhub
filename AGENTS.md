@@ -31,10 +31,10 @@ Agyhub 是一个面向 macOS 13.0+ 的原生状态栏应用（Swift + SwiftUI，
 3. **钥匙串与 CLI 文件凭证引擎 (`CLIAccountManager` / `KeychainDriftPolicy`)**：
    - 判定共享钥匙串当前真正归属，拦截 `agy` 后台静默续期引发的串槽覆盖；
    - 管理独立模式下的 `~/.gemini/antigravity-cli/antigravity-oauth-token` 文件切换与自愈。
-4. **周配额管理 (`AccountQuotaManager`)**：不直连任何 Google 内部私有接口、不伪造 `User-Agent`、不直接提取或刷新 OAuth Token；仅针对当前活跃的 App 槽位与（开启独立模式且不同邮箱时的）独立 CLI 槽位，经版本门禁（`agy >= 1.1.11`）按 180 秒成功冷却 / 300 秒失败退避调用官方只读命令 `agy -p "/usage" --output-format json --print-timeout 20s`（禁用自动更新）获取 5 小时与周度配额并持久化至 `~/.agy-profiles/quota_cache.json`；被切走的备用账号保持切换前缓存的配额与状态，不在后台探测。
+4. **周配额管理 (`AccountQuotaManager`)**：不直连任何 Google 内部私有接口、不伪造 `User-Agent`、不直接提取或刷新 OAuth Token；仅针对当前活跃的 App 槽位与（开启独立模式且不同邮箱时的）独立 CLI 槽位，经版本门禁（`agy >= 1.1.11`）按 600 秒成功冷却 / 300 秒失败退避（含 `.slotMismatch` 退避）优先调用非交互官方命令 `agy usage --json`（旧版回退 `agy -p "/usage" --output-format json --print-timeout 35s`，禁用自动更新）获取 5 小时与周度配额并持久化至 `~/.agy-profiles/quota_cache.json`；被切走的备用账号保持切换前缓存的配额与状态，不在后台探测。
 5. **低开销监控管道 (`MonitorDaemonClient` / `SessionDirectoryWatcher` / `PollingSchedulePolicy` / `MonitorPayloadEquivalencePolicy`)**：
    - 维护常驻 `agy-monitor.py --daemon` NDJSON 长连接，异常时指数退避重启并无缝降级单次 `--json`；
-   - 通过 `FSEvents` 防抖监听（400ms）感知本地会话写入；
+   - 通过 `FSEvents` 防抖监听（1.5s，隐藏态 10s 节流）感知本地会话写入；
    - 按弹窗/独立窗口显隐与活跃状态动态调度轮询间隔，结合 `etag` / `unchanged` 与展示等价比较跳过无意义 `@Published` 赋值。
 6. **状态中枢 (`AGYHubStore`)**：协调可见性自适应刷新、`refreshCLIAccountState()`、`refreshQuotasIfNeeded()` 以及 App 与 CLI 切号动作。
 7. **双语本地化与 UI 视图层 (`AppLanguage` / `L10n` / `MainDashboardView` / `CompactProfileRowView` / `SettingsPopoverView`)**：支持「跟随系统 / 简体中文 / English」界面语言切换与 `UserDefaults` 持久化（无需重启即时刷新），覆盖菜单栏弹窗（支持独立窗口固定）、账号列表（`App | CLI` 切换胶囊）、活跃会话、诊断详情、用量趋势、设置页与状态栏菜单。
@@ -66,7 +66,7 @@ Agyhub 是一个面向 macOS 13.0+ 的原生状态栏应用（Swift + SwiftUI，
 1. **唯一写盘口**：写 `~/.gemini/antigravity-cli/antigravity-oauth-token` 必须经由 `CLIAccountManager.writeValidatedTokenFile(_:toPath:)`（剥离 `go-keyring-base64:` 前缀、校验 `id_token_email` 与非空 `access_token`、`.atomic` 原子替换、固定 `0o600` 权限）。
 2. **禁止先删后等**：`switchCLITokenFile` 在目标账号未缓存或缓存损坏时，**必须保留当前有效 token 文件不动**；终端重登命令统一使用 `SSH_CLIENT=1 <agy> acp --login`（实测即使已有文件仍会触发新 OAuth 登录，完成后再原子覆写，中途取消不影响在用会话）。
 3. **缺失/损坏自愈**：`isCLIIndependentMode == true` 且已授权保险箱时，`detectActiveCLIProfile` 通过 `ensureCLITokenFileIfNeeded` 自动检查文件健康度；若缺失或为 0 字节/坏 JSON，按 `cli_active.json` → 优先候选邮箱 → `cli-vault` 已有槽位 顺序自动补写回盘；无法补出时在 UI 提示条展示橙色缺失警告。
-4. **零内部 API 直连**：`AccountQuotaManager` 严禁直接请求 `daily-cloudcode-pa.googleapis.com`、`oauth2.googleapis.com` 或读取钥匙串中的 OAuth token 发起网络请求；一切活跃配额查询一律委托给经版本校验的官方 `agy -p "/usage"` 命令行进程，且不得替闲置备用账号探测或回写 Token 文件。
+4. **零内部 API 直连**：`AccountQuotaManager` 严禁直接请求 `daily-cloudcode-pa.googleapis.com`、`oauth2.googleapis.com` 或读取钥匙串中的 OAuth token 发起网络请求；一切活跃配额查询一律委托给经版本校验的官方 `agy usage --json`（旧版回退 `agy -p "/usage"`）命令行进程，且不得替闲置备用账号探测或回写 Token 文件。
 5. **App 切号免视口破坏**：`switchToProfile` 通过“仅向 `.regular` 主应用发优雅退出请求并等 `Helper`/`language_server` 彻底退出（8s 窗口）→ 热写共享钥匙串并同步 `app_storage.json` → 净化为 macOS 原生 GUI 环境变量后 `open -a /Applications/Antigravity.app` 单实例拉起”，严禁传递 `--user-data-dir`、`-n` 或泄露父进程脏环境变量。
 6. **开源零密钥与严禁后台代刷 Token（关联 `ADR-001` 7.4 节）**：严禁在源码、测试或脚本中硬编码任何 OAuth 密钥，也严禁以临时 `HOME` + `SSH_CLIENT=1` 等方式在后台拉起官方 `agy` 进程替备用账号探测或刷新 Token；被切走的闲置备用账号保持切换前缓存在 `~/.agy-profiles/quota_cache.json` 的配额与状态，切回激活后自动更新。
 
@@ -83,7 +83,7 @@ Agyhub 是一个面向 macOS 13.0+ 的原生状态栏应用（Swift + SwiftUI，
   - 支持命令：`snapshot`（带 `if_none_match` 对比基于剔除 `timestamp` 载荷计算的 16 位 SHA-256 `etag`，未变更返回 `unchanged: true`）、`recent_503`、`usage_history`、`analyze_session`、`ping`；单条异常返回 `{"id": ..., "ok": false, "error": ...}` 不崩溃，stdin EOF / `BrokenPipeError` 退出码 `0`。
   - 原有 `--json`、`--recent-503`、`--usage-history`、`--analyze-session` CLI 模式完全向后兼容，并作为 `MonitorDaemonClient` 异常退避窗口（1s~30s）的无缝降级路径。
 - **Swift 侧可见性降频与防抖 (`Sources/Models.swift` & `Sources/MonitorRuntime.swift`)**：
-  - `SessionDirectoryWatcher`（`CoreServices` `FSEventStream`，无需额外链接参数）监听 `~/.gemini/antigravity/brain` 与 `~/.gemini/antigravity-cli/brain` 并做 400ms 防抖；
+  - `SessionDirectoryWatcher`（`CoreServices` `FSEventStream`，无需额外链接参数）监听 `~/.gemini/antigravity/brain` 与 `~/.gemini/antigravity-cli/brain` 并做 1.5s 防抖（隐藏态 10s 节流）；
   - `PollingSchedulePolicy` 根据 `AGYHubStore.isDashboardVisible` 执行三态轮询（可见 `5.0s` / 收起有活跃会话 `15.0s` / 收起空闲 `60.0s`，切回可见立即刷新）；
   - `MonitorPayloadEquivalencePolicy` 结合 `unchanged: true` 与忽略 `timestamp` 的展示等价比较，跳过无实质变化的 `@Published` 赋值。
 

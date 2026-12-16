@@ -948,6 +948,46 @@ enum CLIAccountManager {
         return nil
     }
 
+    /// 判断文件名是否为官方 CLI 按时间戳命名的日志文件（`cli-YYYYMMDD_HHMMSS.log`），字典序即时间序
+    private static func isTimestampedCLILogFilename(_ name: String) -> Bool {
+        guard name.hasPrefix("cli-"), name.hasSuffix(".log"), name.count == 23 else { return false }
+        let bytes = Array(name.utf8)
+        for i in 4..<12 {
+            if bytes[i] < 48 || bytes[i] > 57 { return false }
+        }
+        if bytes[12] != 95 { return false } // '_'
+        for i in 13..<19 {
+            if bytes[i] < 48 || bytes[i] > 57 { return false }
+        }
+        return true
+    }
+
+    /// 预筛选 CLI 日志目录中的候选文件名：目录文件数庞大时仅按时间戳字典序保留最近 `maxTimestamped` 个，避免对上万个历史日志逐一 stat
+    static func selectCandidateCLILogFilenames(_ filenames: [String], maxTimestamped: Int = 16) -> [String] {
+        let cap = max(1, maxTimestamped)
+        let logNames = filenames.filter { $0.hasSuffix(".log") }
+        if logNames.count <= cap {
+            return logNames
+        }
+        var timestamped: [String] = []
+        var others: [String] = []
+        timestamped.reserveCapacity(logNames.count)
+        for name in logNames {
+            if isTimestampedCLILogFilename(name) {
+                timestamped.append(name)
+            } else {
+                others.append(name)
+            }
+        }
+        timestamped.sort(by: >)
+        var selected = Array(timestamped.prefix(cap))
+        if !others.isEmpty {
+            others.sort(by: >)
+            selected.append(contentsOf: others.prefix(cap))
+        }
+        return selected
+    }
+
     private static func candidateCLILogFiles(homeDir: String) -> [(url: URL, mtime: Date)] {
         let fm = FileManager.default
         let cliDir = "\(homeDir)/.gemini/antigravity-cli"
@@ -962,8 +1002,10 @@ enum CLIAccountManager {
             candidateURLs.append((resolvedMain, dt))
             seenPaths.insert(resolvedMain.resolvingSymlinksInPath().path)
         }
-        if let files = try? fm.contentsOfDirectory(at: URL(fileURLWithPath: logDir), includingPropertiesForKeys: [.contentModificationDateKey]) {
-            for f in files where f.pathExtension == "log" {
+        if let rawNames = try? fm.contentsOfDirectory(atPath: logDir) {
+            let prefiltered = selectCandidateCLILogFilenames(rawNames, maxTimestamped: 16)
+            for name in prefiltered {
+                let f = URL(fileURLWithPath: "\(logDir)/\(name)")
                 if !seenPaths.isEmpty && seenPaths.contains(f.path) {
                     continue
                 }
@@ -1873,7 +1915,7 @@ enum AccountQuotaManager {
     }
 
     static let minimumSupportedCLIVersion = CLISemVer(major: 1, minor: 1, patch: 11)
-    static let autoQuotaCooldown: TimeInterval = 180.0
+    static let autoQuotaCooldown: TimeInterval = 600.0
     static let failureQuotaCooldown: TimeInterval = 300.0
     static let usagePrintTimeoutSeconds: Int = 35
     static let usageProcessTimeoutSeconds: TimeInterval = 40.0
@@ -1918,7 +1960,7 @@ enum AccountQuotaManager {
         return parsed >= minimumSupportedCLIVersion
     }
 
-    /// 为官方 `agy -p "/usage"` 构造干净且槽位隔离的运行环境
+    /// 为官方 `agy usage --json`（旧版本回退 `-p "/usage"`）构造干净且槽位隔离的运行环境
     static func buildUsageProbeEnvironment(
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         target: QuotaSlotTarget,
@@ -2189,10 +2231,16 @@ enum AccountQuotaManager {
         return nil
     }
 
+    struct CLIProbeCapability: Equatable {
+        let isSupportedVersion: Bool
+        let supportsUsageSubcommand: Bool
+    }
+
     private struct CachedVersionCheck {
         let path: String
         let modDate: Date?
         let supported: Bool
+        let supportsUsageSubcommand: Bool?
     }
 
     private static let versionCacheLock = NSLock()
@@ -2216,7 +2264,7 @@ enum AccountQuotaManager {
         return markers.contains(where: { lower.contains($0) })
     }
 
-    /// 校验官方 `agy -p "/usage" --output-format json` 响应，拒绝 num_turns > 0 或非 usage 命令输出
+    /// 校验官方 `agy usage --json` / `-p "/usage" --output-format json` 响应，拒绝 num_turns > 0 或非 usage 命令输出
     static func parseUsageCommandResult(
         data: Data,
         email: String,
@@ -2309,6 +2357,99 @@ enum AccountQuotaManager {
         versionCacheLock.unlock()
     }
 
+    /// 判断 `agy usage --help` 输出是否包含独立 `usage` 子命令帮助文本（区分不支持子命令时回退的顶层 `Usage of agy`）
+    static func isUsageSubcommandHelp(_ text: String) -> Bool {
+        text.lowercased().contains("usage: agy usage")
+    }
+
+    /// 构造配额探测参数：支持 `agy usage --json` 时优先走无交互子命令，杜绝 `-p /usage` 在网络抖动时拉起浏览器 OAuth
+    static func buildUsageProbeArguments(supportsUsageSubcommand: Bool) -> [String] {
+        if supportsUsageSubcommand {
+            return ["usage", "--json"]
+        }
+        return ["-p", "/usage", "--output-format", "json", "--print-timeout", "\(usagePrintTimeoutSeconds)s"]
+    }
+
+    /// 探测并缓存 `agy` 二进制版本门禁与非交互 `usage` 子命令支持情况（按路径 + modDate 缓存，瞬时失败不锁定）
+    static func resolveCLIProbeCapability(
+        agyPath: String,
+        homeDir: String,
+        forceRefresh: Bool = false,
+        runCommand: ((String, [String], [String: String]) -> (exitCode: Int32, stdout: Data, stderr: Data))? = nil
+    ) -> CLIProbeCapability {
+        let modDate = (try? FileManager.default.attributesOfItem(atPath: agyPath)[.modificationDate]) as? Date
+        var cachedSupportedVersion: Bool? = nil
+        if !forceRefresh {
+            versionCacheLock.lock()
+            if let cached = cachedVersionCheck, cached.path == agyPath, cached.modDate == modDate {
+                if let usageSupport = cached.supportsUsageSubcommand {
+                    let cap = CLIProbeCapability(
+                        isSupportedVersion: cached.supported,
+                        supportsUsageSubcommand: usageSupport
+                    )
+                    versionCacheLock.unlock()
+                    return cap
+                }
+                cachedSupportedVersion = cached.supported
+            }
+            versionCacheLock.unlock()
+        }
+
+        let env = buildUsageProbeEnvironment(target: .activeApp, homeDir: homeDir)
+        let execCommand: ([String]) -> (exitCode: Int32, stdout: Data, stderr: Data) = { args in
+            if let custom = runCommand {
+                return custom(agyPath, args, env)
+            }
+            return runCapturedProcess(
+                executablePath: agyPath,
+                arguments: args,
+                environment: env,
+                timeoutSeconds: 5.0
+            )
+        }
+
+        let isSupportedVersion: Bool
+        if let cachedVer = cachedSupportedVersion {
+            isSupportedVersion = cachedVer
+        } else {
+            let verRes = execCommand(["--version"])
+            let outText = String(data: verRes.stdout, encoding: .utf8) ?? ""
+            guard verRes.exitCode == 0, let parsed = parseCLIVersion(outText) else {
+                return CLIProbeCapability(isSupportedVersion: false, supportsUsageSubcommand: false)
+            }
+            isSupportedVersion = parsed >= minimumSupportedCLIVersion
+        }
+
+        var supportsUsageSubcommand = false
+        var cachedUsageSupport: Bool? = false
+        if isSupportedVersion {
+            let helpRes = execCommand(["usage", "--help"])
+            if helpRes.exitCode >= 0 {
+                let helpOut = String(data: helpRes.stdout, encoding: .utf8) ?? ""
+                let helpErr = String(data: helpRes.stderr, encoding: .utf8) ?? ""
+                let supported = (helpRes.exitCode == 0) && (isUsageSubcommandHelp(helpOut) || isUsageSubcommandHelp(helpErr))
+                supportsUsageSubcommand = supported
+                cachedUsageSupport = supported
+            } else {
+                // `usage --help` 进程启动或超时失败 (exitCode < 0) 时只当次保守回退，不将 false 锁入缓存
+                cachedUsageSupport = nil
+            }
+        }
+
+        versionCacheLock.lock()
+        cachedVersionCheck = CachedVersionCheck(
+            path: agyPath,
+            modDate: modDate,
+            supported: isSupportedVersion,
+            supportsUsageSubcommand: cachedUsageSupport
+        )
+        versionCacheLock.unlock()
+        return CLIProbeCapability(
+            isSupportedVersion: isSupportedVersion,
+            supportsUsageSubcommand: supportsUsageSubcommand
+        )
+    }
+
     static func ensureSupportedCLIVersion(
         agyPath: String,
         homeDir: String,
@@ -2326,24 +2467,32 @@ enum AccountQuotaManager {
             versionCacheLock.unlock()
         }
 
-        let env = buildUsageProbeEnvironment(target: .activeApp, homeDir: homeDir)
-        let res = runVersionCheck?(agyPath, env) ?? runCapturedProcess(
-            executablePath: agyPath,
-            arguments: ["--version"],
-            environment: env,
-            timeoutSeconds: 5.0
-        )
-        let outText = String(data: res.stdout, encoding: .utf8) ?? ""
-        // 仅在进程正常退出且成功解析出版本号时写入缓存，避免自更新瞬间或瞬时故障把 supported=false 永久锁死
-        guard res.exitCode == 0, let parsed = parseCLIVersion(outText) else {
-            return false
-        }
-        let supported = parsed >= minimumSupportedCLIVersion
+        if let customVersionCheck = runVersionCheck {
+            let env = buildUsageProbeEnvironment(target: .activeApp, homeDir: homeDir)
+            let res = customVersionCheck(agyPath, env)
+            let outText = String(data: res.stdout, encoding: .utf8) ?? ""
+            // 仅在进程正常退出且成功解析出版本号时写入缓存，避免自更新瞬间或瞬时故障把 supported=false 永久锁死
+            guard res.exitCode == 0, let parsed = parseCLIVersion(outText) else {
+                return false
+            }
+            let supported = parsed >= minimumSupportedCLIVersion
 
-        versionCacheLock.lock()
-        cachedVersionCheck = CachedVersionCheck(path: agyPath, modDate: modDate, supported: supported)
-        versionCacheLock.unlock()
-        return supported
+            versionCacheLock.lock()
+            cachedVersionCheck = CachedVersionCheck(
+                path: agyPath,
+                modDate: modDate,
+                supported: supported,
+                supportsUsageSubcommand: nil
+            )
+            versionCacheLock.unlock()
+            return supported
+        }
+
+        return resolveCLIProbeCapability(
+            agyPath: agyPath,
+            homeDir: homeDir,
+            forceRefresh: forceRefresh
+        ).isSupportedVersion
     }
 
     private static let officialProbeQueue = DispatchQueue(label: "com.antigravity.agyhub.usageprobe", qos: .utility)
@@ -2393,12 +2542,14 @@ enum AccountQuotaManager {
         return auth.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != expectedKey
     }
 
+    /// 通过官方 CLI 查询当前活跃槽位配额（优先走无交互 `agy usage --json`，避免网络 EOF 时触发浏览器 OAuth 弹窗）
     static func fetchActiveSlotQuota(
         target: QuotaSlotTarget,
         email: String,
         tier: String?,
         homeDir: String,
         forceRefreshVersionCheck: Bool = false,
+        resolveBinary: ((String) -> String?)? = nil,
         resolveSlotOwner: ((QuotaSlotTarget, String) -> String?)? = nil,
         runCLI: ((QuotaSlotTarget, String) async -> (exitCode: Int32, stdout: Data, stderr: Data))? = nil
     ) async -> QuotaFetchResult {
@@ -2425,7 +2576,8 @@ enum AccountQuotaManager {
             cliResult = await customRunner(target, homeDir)
             guard slotOwnerMatches() else { return .slotMismatch }
         } else {
-            guard let agyPath = resolveOfficialAGYBinary(homeDir: homeDir) else {
+            let binaryResolver = resolveBinary ?? { resolveOfficialAGYBinary(homeDir: $0) }
+            guard let agyPath = binaryResolver(homeDir) else {
                 return .failed
             }
             enum SyncProbeOutcome {
@@ -2435,7 +2587,12 @@ enum AccountQuotaManager {
             }
             let outcome = await withCheckedContinuation { continuation in
                 officialProbeQueue.async {
-                    guard ensureSupportedCLIVersion(agyPath: agyPath, homeDir: homeDir, forceRefresh: forceRefreshVersionCheck) else {
+                    let capability = resolveCLIProbeCapability(
+                        agyPath: agyPath,
+                        homeDir: homeDir,
+                        forceRefresh: forceRefreshVersionCheck
+                    )
+                    guard capability.isSupportedVersion else {
                         continuation.resume(returning: SyncProbeOutcome.unsupportedOrMissingBinary)
                         return
                     }
@@ -2444,10 +2601,11 @@ enum AccountQuotaManager {
                         return
                     }
                     let env = buildUsageProbeEnvironment(target: target, homeDir: homeDir)
+                    let probeArgs = buildUsageProbeArguments(supportsUsageSubcommand: capability.supportsUsageSubcommand)
                     let probeStartedAt = Date()
                     let res = runCapturedProcess(
                         executablePath: agyPath,
-                        arguments: ["-p", "/usage", "--output-format", "json", "--print-timeout", "\(usagePrintTimeoutSeconds)s"],
+                        arguments: probeArgs,
                         environment: env,
                         timeoutSeconds: usageProcessTimeoutSeconds
                     )

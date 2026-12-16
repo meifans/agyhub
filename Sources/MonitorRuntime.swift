@@ -1193,6 +1193,10 @@ final class AGYHubStore: ObservableObject {
                                     retryDelaySeconds: retryDelaySeconds
                                 )
                             }
+                        } else {
+                            // 槽位不匹配时同样写入失败冷却时间戳，避免常规轮询每 3~10 秒死循环拉起 agy 进程
+                            self.lastQuotaFailureTimes[email] = Date()
+                            LocalAccountDetector.appendLog("额度探测槽位不匹配 [\(email)]，进入失败冷却窗口")
                         }
                     }
                 }
@@ -1427,7 +1431,7 @@ final class AGYHubStore: ObservableObject {
         }
         let watcher = SessionDirectoryWatcher(
             candidatePaths: candidates,
-            debounceInterval: 0.4
+            debounceInterval: 1.5
         ) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
