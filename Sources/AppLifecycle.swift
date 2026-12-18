@@ -25,6 +25,11 @@ enum WindowSizePolicy {
     static let defaultStandaloneSize = NSSize(width: 476, height: 560)
     static let mainMinSize = NSSize(width: 440, height: 380)
     static let mainMaxSize = NSSize(width: 1200, height: 1400)
+    static let minimalSize = NSSize(width: 136, height: 56)
+    static let minimalMinSize = NSSize(width: 108, height: 44)
+    static let minimalMaxSize = NSSize(width: 340, height: 110)
+    static let minimalCornerInset: CGFloat = 10
+    static let minimalTopInset: CGFloat = 8
 
     static let mainWidthDefaultsKey = "agyhub.mainWindow.width"
     static let mainHeightDefaultsKey = "agyhub.mainWindow.height"
@@ -55,6 +60,57 @@ enum WindowSizePolicy {
         let clamped = clampedWindowSize(width: size.width, height: size.height, defaultSize: size)
         UserDefaults.standard.set(Double(clamped.width), forKey: widthKey)
         UserDefaults.standard.set(Double(clamped.height), forKey: heightKey)
+    }
+
+    /// 切换至极简模式时自动停靠在可见屏幕右上角，利用桌面右侧空区且不遮挡窗口左上角红绿灯
+    static func frameForMinimalMode(
+        from currentFrame: NSRect,
+        minimalSize: NSSize = minimalSize,
+        visibleScreenFrame: NSRect?
+    ) -> NSRect {
+        let targetOrigin: NSPoint
+        if let screen = visibleScreenFrame, screen.width > 0, screen.height > 0 {
+            targetOrigin = NSPoint(
+                x: screen.maxX - minimalSize.width - minimalCornerInset,
+                y: screen.maxY - minimalSize.height - minimalTopInset
+            )
+        } else {
+            targetOrigin = NSPoint(
+                x: currentFrame.maxX - minimalSize.width,
+                y: currentFrame.maxY - minimalSize.height
+            )
+        }
+        return clampFrame(NSRect(origin: targetOrigin, size: minimalSize), within: visibleScreenFrame)
+    }
+
+    /// 退出极简模式时恢复进入前保存的完整窗口位置与尺寸，并约束在可见屏幕内
+    static func frameRestoringFromMinimalMode(
+        from savedNormalFrame: NSRect,
+        visibleScreenFrame: NSRect?
+    ) -> NSRect {
+        let clampedNormal = clampedWindowSize(
+            width: savedNormalFrame.width,
+            height: savedNormalFrame.height,
+            defaultSize: defaultMainSize
+        )
+        return clampFrame(NSRect(origin: savedNormalFrame.origin, size: clampedNormal), within: visibleScreenFrame)
+    }
+
+    private static func clampFrame(_ frame: NSRect, within visibleScreenFrame: NSRect?) -> NSRect {
+        guard let screen = visibleScreenFrame, screen.width > 0, screen.height > 0 else {
+            return frame
+        }
+        let margin: CGFloat = 8
+        let minX = screen.minX + margin
+        let maxX = max(minX, screen.maxX - frame.width - margin)
+        let minY = screen.minY + margin
+        let maxY = max(minY, screen.maxY - frame.height - margin)
+        return NSRect(
+            x: min(max(frame.origin.x, minX), maxX),
+            y: min(max(frame.origin.y, minY), maxY),
+            width: frame.width,
+            height: frame.height
+        )
     }
 }
 
@@ -102,17 +158,30 @@ enum WindowResizeEdgePolicy {
     static let verticalEdgeInset: CGFloat = 6.5
     static let cornerExtent: CGFloat = 16.0
 
+    private static func resolvedInsets(for bounds: NSRect) -> (hInset: CGFloat, vInset: CGFloat, corner: CGFloat)? {
+        if bounds.width <= 380 && bounds.height <= 120 {
+            let corner: CGFloat = 8.0
+            let hInset: CGFloat = 5.0
+            let vInset: CGFloat = 4.5
+            guard bounds.width > corner * 2, bounds.height > corner * 2 else { return nil }
+            return (hInset, vInset, corner)
+        }
+        guard bounds.width > cornerExtent * 2, bounds.height > cornerExtent * 2 else {
+            return nil
+        }
+        return (horizontalEdgeInset, verticalEdgeInset, cornerExtent)
+    }
+
     static func resizeEdge(at point: NSPoint, in bounds: NSRect) -> WindowResizeEdges? {
-        guard bounds.width > cornerExtent * 2,
-              bounds.height > cornerExtent * 2,
+        guard let insets = resolvedInsets(for: bounds),
               bounds.contains(point) else {
             return nil
         }
 
-        let inLeftCornerBand = point.x <= cornerExtent
-        let inRightCornerBand = point.x >= bounds.maxX - cornerExtent
-        let inBottomCornerBand = point.y <= cornerExtent
-        let inTopCornerBand = point.y >= bounds.maxY - cornerExtent
+        let inLeftCornerBand = point.x <= insets.corner
+        let inRightCornerBand = point.x >= bounds.maxX - insets.corner
+        let inBottomCornerBand = point.y <= insets.corner
+        let inTopCornerBand = point.y >= bounds.maxY - insets.corner
 
         if inLeftCornerBand && inBottomCornerBand { return [.left, .bottom] }
         if inRightCornerBand && inBottomCornerBand { return [.right, .bottom] }
@@ -120,32 +189,33 @@ enum WindowResizeEdgePolicy {
         if inRightCornerBand && inTopCornerBand { return [.right, .top] }
 
         var edges: WindowResizeEdges = []
-        if point.x <= horizontalEdgeInset {
+        if point.x <= insets.hInset {
             edges.insert(.left)
-        } else if point.x >= bounds.maxX - horizontalEdgeInset {
+        } else if point.x >= bounds.maxX - insets.hInset {
             edges.insert(.right)
         }
-        if point.y <= verticalEdgeInset {
+        if point.y <= insets.vInset {
             edges.insert(.bottom)
-        } else if point.y >= bounds.maxY - verticalEdgeInset {
+        } else if point.y >= bounds.maxY - insets.vInset {
             edges.insert(.top)
         }
         return edges.isEmpty ? nil : edges
     }
 
     static func cursorZones(in bounds: NSRect) -> [(NSRect, WindowResizeEdges)] {
+        guard let insets = resolvedInsets(for: bounds) else { return [] }
         let w = bounds.width
         let h = bounds.height
-        guard w > cornerExtent * 2, h > cornerExtent * 2 else { return [] }
+        let c = insets.corner
         return [
-            (NSRect(x: 0, y: 0, width: cornerExtent, height: cornerExtent), [.left, .bottom]),
-            (NSRect(x: w - cornerExtent, y: 0, width: cornerExtent, height: cornerExtent), [.right, .bottom]),
-            (NSRect(x: 0, y: h - cornerExtent, width: cornerExtent, height: cornerExtent), [.left, .top]),
-            (NSRect(x: w - cornerExtent, y: h - cornerExtent, width: cornerExtent, height: cornerExtent), [.right, .top]),
-            (NSRect(x: 0, y: cornerExtent, width: horizontalEdgeInset, height: h - cornerExtent * 2), .left),
-            (NSRect(x: w - horizontalEdgeInset, y: cornerExtent, width: horizontalEdgeInset, height: h - cornerExtent * 2), .right),
-            (NSRect(x: cornerExtent, y: 0, width: w - cornerExtent * 2, height: verticalEdgeInset), .bottom),
-            (NSRect(x: cornerExtent, y: h - verticalEdgeInset, width: w - cornerExtent * 2, height: verticalEdgeInset), .top),
+            (NSRect(x: 0, y: 0, width: c, height: c), [.left, .bottom]),
+            (NSRect(x: w - c, y: 0, width: c, height: c), [.right, .bottom]),
+            (NSRect(x: 0, y: h - c, width: c, height: c), [.left, .top]),
+            (NSRect(x: w - c, y: h - c, width: c, height: c), [.right, .top]),
+            (NSRect(x: 0, y: c, width: insets.hInset, height: h - c * 2), .left),
+            (NSRect(x: w - insets.hInset, y: c, width: insets.hInset, height: h - c * 2), .right),
+            (NSRect(x: c, y: 0, width: w - c * 2, height: insets.vInset), .bottom),
+            (NSRect(x: c, y: h - insets.vInset, width: w - c * 2, height: insets.vInset), .top),
         ]
     }
 
@@ -481,6 +551,10 @@ final class AGYAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var mainWindow: AGYMainWindow?
     private var standaloneWindow: AGYMainWindow?
+    private var isMainWindowMinimalMode = false
+    private var isStandaloneWindowMinimalMode = false
+    private var savedMainNormalFrame: NSRect?
+    private var savedStandaloneNormalFrame: NSRect?
     private var hasUserMovedMainWindow = false
     private var isProgrammaticPositioning = false
     private var cancellables = Set<AnyCancellable>()
@@ -643,6 +717,63 @@ final class AGYAppDelegate: NSObject, NSApplicationDelegate {
         syncActivationPolicy()
     }
 
+    /// 切换目标窗口的极简左上角悬浮微卡与完整模式，同时保护持久化尺寸不被极简尺寸覆盖
+    func setMinimalMode(_ enabled: Bool, isStandaloneWindow: Bool) {
+        let targetWindow = isStandaloneWindow ? standaloneWindow : mainWindow
+        guard let win = targetWindow else { return }
+
+        let visibleScreenFrame = (win.screen ?? NSScreen.main)?.visibleFrame
+        if isStandaloneWindow {
+            isStandaloneWindowMinimalMode = enabled
+        } else {
+            isMainWindowMinimalMode = enabled
+        }
+
+        if enabled {
+            if isStandaloneWindow {
+                savedStandaloneNormalFrame = win.frame
+            } else {
+                savedMainNormalFrame = win.frame
+            }
+            win.level = .floating
+            win.minSize = WindowSizePolicy.minimalMinSize
+            win.maxSize = WindowSizePolicy.minimalMaxSize
+            let minimalFrame = WindowSizePolicy.frameForMinimalMode(
+                from: win.frame,
+                minimalSize: WindowSizePolicy.minimalSize,
+                visibleScreenFrame: visibleScreenFrame
+            )
+            isProgrammaticPositioning = true
+            win.setFrame(minimalFrame, display: true, animate: true)
+            isProgrammaticPositioning = false
+        } else {
+            win.level = .normal
+            win.minSize = WindowSizePolicy.mainMinSize
+            win.maxSize = WindowSizePolicy.mainMaxSize
+            let fallbackSize: NSSize = isStandaloneWindow
+                ? WindowSizePolicy.loadSavedSize(
+                    widthKey: WindowSizePolicy.standaloneWidthDefaultsKey,
+                    heightKey: WindowSizePolicy.standaloneHeightDefaultsKey,
+                    defaultSize: WindowSizePolicy.defaultStandaloneSize
+                )
+                : WindowSizePolicy.loadSavedSize(
+                    widthKey: WindowSizePolicy.mainWidthDefaultsKey,
+                    heightKey: WindowSizePolicy.mainHeightDefaultsKey,
+                    defaultSize: WindowSizePolicy.defaultMainSize
+                )
+            let fallbackFrame = NSRect(origin: win.frame.origin, size: fallbackSize)
+            let targetNormalFrame = (isStandaloneWindow ? savedStandaloneNormalFrame : savedMainNormalFrame) ?? fallbackFrame
+            let restoredFrame = WindowSizePolicy.frameRestoringFromMinimalMode(
+                from: targetNormalFrame,
+                visibleScreenFrame: visibleScreenFrame
+            )
+            isProgrammaticPositioning = true
+            win.setFrame(restoredFrame, display: true, animate: true)
+            isProgrammaticPositioning = false
+        }
+        win.invalidateShadow()
+    }
+
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
@@ -746,8 +877,8 @@ final class AGYAppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: NSWindow.didResizeNotification, object: win)
             .receive(on: RunLoop.main)
-            .sink { [weak win] _ in
-                guard let w = win else { return }
+            .sink { [weak self, weak win] _ in
+                guard let self = self, let w = win, !self.isMainWindowMinimalMode else { return }
                 WindowSizePolicy.saveSize(
                     w.contentLayoutRect.size,
                     widthKey: WindowSizePolicy.mainWidthDefaultsKey,
@@ -837,8 +968,8 @@ final class AGYAppDelegate: NSObject, NSApplicationDelegate {
             win.center()
             NotificationCenter.default.publisher(for: NSWindow.didResizeNotification, object: win)
                 .receive(on: RunLoop.main)
-                .sink { [weak win] _ in
-                    guard let w = win else { return }
+                .sink { [weak self, weak win] _ in
+                    guard let self = self, let w = win, !self.isStandaloneWindowMinimalMode else { return }
                     WindowSizePolicy.saveSize(
                         w.contentLayoutRect.size,
                         widthKey: WindowSizePolicy.standaloneWidthDefaultsKey,

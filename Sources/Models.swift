@@ -3332,6 +3332,57 @@ enum LiveTelemetryPolicy {
     }
 }
 
+/// 极简模式单行状态快照：汇总实时 token 速度与固定 3 分钟窗口缓存命中率
+struct MinimalStatusSnapshot: Equatable {
+    let tps: Double
+    let cachePctThreeMinutes: Double
+    let hasCacheData: Bool
+    let activeAgentCount: Int
+    let hasAlert: Bool
+
+    var tpsNumberText: String {
+        "\(Int(tps.rounded()))"
+    }
+
+    var tpsText: String {
+        "\(tpsNumberText) t/s"
+    }
+
+    var cachePctText: String {
+        hasCacheData ? String(format: "%.1f%%", cachePctThreeMinutes) : "-"
+    }
+}
+
+/// 极简模式状态指标提取策略（固定按 3 分钟窗口聚合缓存率，不受主图表时间跨度切换影响）
+enum MinimalStatusPolicy {
+    static func snapshot(
+        samples: [LiveTelemetrySample],
+        payload: MonitorPayload,
+        now: Date = Date()
+    ) -> MinimalStatusSnapshot {
+        let referenceDate = max(now, samples.last?.timestamp ?? now)
+        let summary3m = LiveTelemetryPolicy.windowSummary(
+            in: .threeMinutes,
+            from: samples,
+            todayStats: payload.todayStats,
+            now: referenceDate
+        )
+        let liveMetrics = LiveTelemetryPolicy.extractLiveMetrics(from: payload)
+        let latestSample = samples.last
+        let tps = latestSample?.totalTps ?? liveMetrics.totalTps
+        let activeAgents = latestSample?.activeAgentCount ?? liveMetrics.activeAgentCount
+        let hasCacheData = summary3m.hasWindowTraffic || payload.todayStats.hasData || !samples.isEmpty
+
+        return MinimalStatusSnapshot(
+            tps: max(0.0, tps),
+            cachePctThreeMinutes: summary3m.cachePct,
+            hasCacheData: hasCacheData,
+            activeAgentCount: max(0, activeAgents),
+            hasAlert: payload.hasAlert
+        )
+    }
+}
+
 enum SessionListLayoutPolicy {
     static let maxVisibleRowsWhenExpanded = 3
     static let defaultVisibleRowsWhenExpanded = 3

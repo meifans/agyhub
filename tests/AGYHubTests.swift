@@ -162,6 +162,7 @@ struct AGYHubTestsRunner {
         testFetchActiveSlotQuotaInvokesUsageSubcommandAndHandlesNetworkEOF()
         testSlotMismatchEntersCooldownPreventingTightRetryLoop()
         testDetectLatestLogAuthPreFiltersLargeLogDirectoryWithoutFullStat()
+        testMinimalStatusPolicyAndWindowAnchorAndCompactBarLayout()
 
         if failures > 0 {
             fputs("\n❌ 共 \(failures) 个断言失败\n", stderr)
@@ -5001,7 +5002,7 @@ for line in sys.stdin:
                         refreshSpinCount: 0,
                         onToggleUsage: {},
                         onRefresh: {},
-                        onOpenStandalone: {},
+                        onToggleMinimalMode: {},
                         onClose: {}
                     )
                     for width in [CGFloat(320), CGFloat(360), CGFloat(390), CGFloat(412), CGFloat(440), CGFloat(464)] {
@@ -5066,7 +5067,7 @@ for line in sys.stdin:
                     outerHorizontalPadding: metrics.outerHorizontalPadding,
                     onToggleUsage: {},
                     onRefresh: {},
-                    onOpenStandalone: {},
+                    onToggleMinimalMode: {},
                     onClose: {}
                 )
                 let barHost = NSHostingView(rootView: bar.frame(width: width))
@@ -5769,7 +5770,7 @@ for line in sys.stdin:
                                 outerHorizontalPadding: metrics.outerHorizontalPadding,
                                 onToggleUsage: {},
                                 onRefresh: {},
-                                onOpenStandalone: {},
+                                onToggleMinimalMode: {},
                                 onClose: {}
                             )
                             let headerHost = NSHostingView(rootView: header.frame(width: width))
@@ -6110,7 +6111,7 @@ for line in sys.stdin:
                 refreshSpinCount: 0,
                 onToggleUsage: {},
                 onRefresh: {},
-                onOpenStandalone: {},
+                onToggleMinimalMode: {},
                 onClose: {}
             )
             let headerHost = NSHostingView(rootView: header.frame(width: 340))
@@ -7531,5 +7532,145 @@ for line in sys.stdin:
 
         let auth = CLIAccountManager.detectLatestLogAuth(homeDir: home)
         expectEqual(auth?.email, "fresh@example.com", "即使目录存在 200+ 历史日志且 cli.log 指向文件 token 模式，也必须精准命中 fresh@example.com")
+    }
+
+    static func testMinimalStatusPolicyAndWindowAnchorAndCompactBarLayout() {
+        let now = Date(timeIntervalSince1970: 1_765_000_000)
+
+        // 1. 构造 5 分钟前低缓存样本（应被 3 分钟窗口排除）+ 2 分钟内高缓存样本
+        let oldSample = LiveTelemetrySample(
+            id: 1,
+            timestamp: now.addingTimeInterval(-300),
+            activeAgentCount: 1,
+            totalTps: 12,
+            totalTokensCumulative: 100_000,
+            deltaTokens: 100_000,
+            cachePct: 10.0,
+            isIdleCacheHold: false,
+            deltaCacheTokens: 10_000,
+            deltaNewTokens: 90_000,
+            agentContexts: []
+        )
+        let recentSample1 = LiveTelemetrySample(
+            id: 2,
+            timestamp: now.addingTimeInterval(-90),
+            activeAgentCount: 2,
+            totalTps: 88,
+            totalTokensCumulative: 300_000,
+            deltaTokens: 200_000,
+            cachePct: 90.0,
+            isIdleCacheHold: false,
+            deltaCacheTokens: 180_000,
+            deltaNewTokens: 20_000,
+            agentContexts: []
+        )
+        let recentSample2 = LiveTelemetrySample(
+            id: 3,
+            timestamp: now.addingTimeInterval(-5),
+            activeAgentCount: 3,
+            totalTps: 146.4,
+            totalTokensCumulative: 400_000,
+            deltaTokens: 100_000,
+            cachePct: 96.0,
+            isIdleCacheHold: false,
+            deltaCacheTokens: 96_000,
+            deltaNewTokens: 4_000,
+            agentContexts: []
+        )
+
+        let payloadWithData = MonitorPayload(
+            timestamp: "2026-12-18 21:45:00",
+            dataDir: "~/.gemini/antigravity",
+            activeCount: 3,
+            totalRoundtrips: 12,
+            hasAlert: false,
+            menubar: MenuBarSummary(icon: "🟢", text: "Agyhub", statusLevel: "active", activeCount: 3),
+            todayStats: TodayStats(
+                totalTokens: 400_000,
+                cacheTokens: 286_000,
+                inputTokens: 100_000,
+                outputTokens: 14_000,
+                cachePct: 71.5,
+                costUsd: 1.23,
+                hasData: true,
+                source: "test"
+            ),
+            sessions: []
+        )
+
+        let snap = MinimalStatusPolicy.snapshot(
+            samples: [oldSample, recentSample1, recentSample2],
+            payload: payloadWithData,
+            now: now
+        )
+        // 3 分钟内: deltaCache = 180k + 96k = 276k, deltaNew = 20k + 4k = 24k -> 276/300 = 92.0%
+        expectEqual(snap.tpsText, "146 t/s", "极简模式应展示当前最新 token 速度")
+        expect(abs(snap.cachePctThreeMinutes - 92.0) < 0.05, "极简模式应严格按 3 分钟窗口计算缓存率 (actual=\(snap.cachePctThreeMinutes))")
+        expectEqual(snap.cachePctText, "92.0%", "3 分钟缓存率应保留 1 位小数")
+        expectEqual(snap.activeAgentCount, 3, "活跃 Agent 数应与最新样本同步")
+        expect(snap.hasCacheData, "存在 3 分钟流量时应标记 hasCacheData")
+
+        // 2. 空样本 + 无今日数据时，缓存率应回退为 "-" 且不误报 0.0%
+        let emptyPayload = MonitorPayload.empty
+        let emptySnap = MinimalStatusPolicy.snapshot(samples: [], payload: emptyPayload, now: now)
+        expectEqual(emptySnap.tpsText, "0 t/s", "空闲无样本时 token 速度应为 0 t/s")
+        expect(!emptySnap.hasCacheData, "无样本且无今日统计时 hasCacheData 应为 false")
+        expectEqual(emptySnap.cachePctText, "-", "无缓存数据时应展示占位符 '-'")
+
+        // 3. 窗口进入极简模式应自动停靠屏幕右上角、尺寸清晰适中，退出时恢复进入前的完整窗口位置与尺寸
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let normalFrame = NSRect(x: 900, y: 300, width: 464, height: 520)
+        let minFrame = WindowSizePolicy.frameForMinimalMode(from: normalFrame, visibleScreenFrame: screen)
+        expectEqual(minFrame.size, WindowSizePolicy.minimalSize, "进入极简模式窗口尺寸应为清晰紧凑的 minimalSize")
+        expect(minFrame.width >= 120 && minFrame.width <= 160 && minFrame.height >= 48 && minFrame.height <= 64, "默认极简微卡应保持易读且不占地的黄金比例 (actual=\(minFrame.size))")
+        expect(abs(minFrame.maxX - (screen.maxX - WindowSizePolicy.minimalCornerInset)) < 0.5, "极简模式应自动停靠在可见屏幕右上角 X")
+        expect(abs(minFrame.maxY - (screen.maxY - WindowSizePolicy.minimalTopInset)) < 0.5, "极简模式应自动停靠在可见屏幕右上角 Y")
+
+        let restoredFrame = WindowSizePolicy.frameRestoringFromMinimalMode(
+            from: normalFrame,
+            visibleScreenFrame: screen
+        )
+        expectEqual(restoredFrame.size, normalFrame.size, "退出极简模式应恢复进入前的完整窗口尺寸")
+        expect(abs(restoredFrame.origin.x - normalFrame.origin.x) < 0.5, "退出极简模式应恢复进入前的完整窗口 X 坐标")
+        expect(abs(restoredFrame.origin.y - normalFrame.origin.y) < 0.5, "退出极简模式应恢复进入前的完整窗口 Y 坐标")
+
+        // 3b. 极简微卡小尺寸下边缘缩放热区应自适应收缩，既可拉大又不吞噬中心点击/拖动区域
+        let tinyBounds = NSRect(origin: .zero, size: WindowSizePolicy.minimalSize)
+        expectEqual(
+            WindowResizeEdgePolicy.resizeEdge(at: NSPoint(x: tinyBounds.midX, y: tinyBounds.midY), in: tinyBounds),
+            nil,
+            "极简微卡中心区域不得被缩放热区吞噬"
+        )
+        expectEqual(
+            WindowResizeEdgePolicy.resizeEdge(at: NSPoint(x: tinyBounds.maxX - 1.5, y: tinyBounds.midY), in: tinyBounds),
+            .right,
+            "极简微卡最外侧右缘应支持横向拖拽调整宽度"
+        )
+
+        // 4. Header 极简按钮图标契约与微卡自适应字号/布局约束
+        expect(DashboardHeaderBarView.usesMinimalModeToggleLeftOfClose, "叉号左边按钮必须切换为极简模式入口")
+        expectEqual(DashboardHeaderBarView.minimalToggleIconName, "pip.enter", "极简模式入口应使用清晰直观的 pip.enter 图标")
+        expectEqual(MinimalStatusBarView.layoutStyle(forSize: WindowSizePolicy.minimalSize), .stackedCompact, "默认极简尺寸应采用清晰双行排版")
+        expectEqual(MinimalStatusBarView.layoutStyle(forSize: CGSize(width: 240, height: 48)), .horizontalExpanded, "拉成宽扁条后应自动切换为单行横排")
+        let defaultScale = MinimalStatusBarView.contentScale(forSize: WindowSizePolicy.minimalSize)
+        let enlargedScale = MinimalStatusBarView.contentScale(forSize: CGSize(width: 190, height: 80))
+        expect(enlargedScale > defaultScale + 0.2, "用户拉大极简微卡时字体缩放系数必须同步放大，避免大卡片配小字")
+        MainActor.assumeIsolated { () -> Void in
+            for lang in [AppLanguage.Resolved.zhHans, AppLanguage.Resolved.en] {
+                for size in [WindowSizePolicy.minimalMinSize, WindowSizePolicy.minimalSize, CGSize(width: 240, height: 48)] {
+                    let bar = MinimalStatusBarView(
+                        snapshot: snap,
+                        lang: lang,
+                        onExitMinimalMode: {},
+                        onClose: {}
+                    )
+                    let host = NSHostingView(rootView: bar.frame(width: size.width, height: size.height))
+                    host.layoutSubtreeIfNeeded()
+                    let fit = host.fittingSize
+                    expect(fit.width <= size.width + 0.5, "极简微卡在尺寸 \(size) (\(lang.rawValue)) 不得横向溢出 (actual=\(fit.width))")
+                    expect(fit.height <= size.height + 1.0, "极简微卡在尺寸 \(size) 不得纵向溢出 (actual=\(fit.height))")
+                }
+            }
+        }
     }
 }

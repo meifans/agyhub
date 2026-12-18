@@ -78,6 +78,9 @@ enum L10nKey: String, CaseIterable {
     case headerTodayLabel
     case refreshDataTooltip
     case openStandaloneTooltip
+    case enterMinimalModeTooltip
+    case exitMinimalModeTooltip
+    case minimalModeCache3mLabel
     case closeWindow
     case settingsTitle
     case closeSettingsTooltip
@@ -267,6 +270,9 @@ enum L10nKey: String, CaseIterable {
         case .headerTodayLabel: return ("Today", "Today")
         case .refreshDataTooltip: return ("刷新数据", "Refresh Data")
         case .openStandaloneTooltip: return ("在新窗口中固定打开", "Open in Standalone Window")
+        case .enterMinimalModeTooltip: return ("极简模式", "Minimal Mode")
+        case .exitMinimalModeTooltip: return ("退出极简模式", "Exit Minimal Mode")
+        case .minimalModeCache3mLabel: return ("3m缓存", "3m Cache")
         case .closeWindow: return ("关闭窗口", "Close Window")
         case .settingsTitle: return ("设置", "Settings")
         case .closeSettingsTooltip: return ("关闭设置", "Close Settings")

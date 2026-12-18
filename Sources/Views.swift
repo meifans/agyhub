@@ -431,7 +431,12 @@ struct SectionCollapseToggleButton: View {
 
 enum MainDashboardWindowChrome {
     @ViewBuilder
-    static func apply<Content: View>(to content: Content) -> some View {
+    static func apply<Content: View>(
+        to content: Content,
+        showsResizeGrip: Bool = true,
+        enablesEdgeResize: Bool = true,
+        cornerRadius: CGFloat = 14
+    ) -> some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(WindowLifecycleConfigurator())
@@ -450,13 +455,19 @@ enum MainDashboardWindowChrome {
                 }
             )
             .overlay(alignment: .bottomTrailing) {
-                ResizeCornerGripView()
+                if showsResizeGrip {
+                    ResizeCornerGripView()
+                }
             }
-            .overlay(WindowResizeOverlay())
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                if enablesEdgeResize {
+                    WindowResizeOverlay()
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
 
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(Color(nsColor: .separatorColor).opacity(0.40), lineWidth: 0.75)
             )
             .ignoresSafeArea()
@@ -483,6 +494,8 @@ struct HakimiHeaderLogoView: View {
 struct DashboardHeaderBarView: View {
     static let showsTodayPillInHeader = true
     static let showsLeadingLogoOnTodayPill = false
+    static let usesMinimalModeToggleLeftOfClose = true
+    static let minimalToggleIconName = "pip.enter"
 
     var stats: TodayStats = .empty
     let hasAlert: Bool
@@ -493,7 +506,7 @@ struct DashboardHeaderBarView: View {
     var outerHorizontalPadding: CGFloat = 12
     var onToggleUsage: () -> Void = {}
     let onRefresh: () -> Void
-    let onOpenStandalone: () -> Void
+    var onToggleMinimalMode: () -> Void = {}
     let onClose: () -> Void
 
     var body: some View {
@@ -537,15 +550,13 @@ struct DashboardHeaderBarView: View {
                     onRefresh()
                 }
 
-                if !isStandaloneWindow {
-                    ImpeccableIconButton(
-                        icon: "macwindow.on.rectangle",
-                        tooltip: L10n.t(.openStandaloneTooltip, lang),
-                        size: 26,
-                        iconSize: 12
-                    ) {
-                        onOpenStandalone()
-                    }
+                ImpeccableIconButton(
+                    icon: Self.minimalToggleIconName,
+                    tooltip: L10n.t(.enterMinimalModeTooltip, lang),
+                    size: 26,
+                    iconSize: 12
+                ) {
+                    onToggleMinimalMode()
                 }
 
                 ImpeccableIconButton(
@@ -563,6 +574,265 @@ struct DashboardHeaderBarView: View {
         }
         .padding(.horizontal, outerHorizontalPadding)
         .padding(.vertical, 7)
+    }
+}
+
+/// 极简模式微卡：高清晰度大号等宽数字，随卡片尺寸等比缩放；默认紧凑双行，拉成宽扁条自动切换单行横排
+struct MinimalStatusBarView: View {
+    enum LayoutStyle: Equatable {
+        case stackedCompact
+        case horizontalExpanded
+    }
+
+    static func layoutStyle(forSize size: CGSize) -> LayoutStyle {
+        (size.width >= 200 && size.height <= 56) ? .horizontalExpanded : .stackedCompact
+    }
+
+    /// 根据当前卡片尺寸计算内容缩放系数，避免用户拉大微卡后字体仍然偏小
+    static func contentScale(forSize size: CGSize) -> CGFloat {
+        let baseW = WindowSizePolicy.minimalSize.width
+        let baseH = WindowSizePolicy.minimalSize.height
+        let wRatio = max(size.width, 80) / baseW
+        let hRatio = max(size.height, 36) / baseH
+        return min(max(min(wRatio, hRatio), 0.80), 1.85)
+    }
+
+    let snapshot: MinimalStatusSnapshot
+    let lang: AppLanguage.Resolved
+    let onExitMinimalMode: () -> Void
+    let onClose: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHoveringCard = false
+
+    private var statusDotColor: Color {
+        if snapshot.hasAlert {
+            return .red
+        }
+        return snapshot.activeAgentCount > 0
+            ? Color(nsColor: .systemGreen)
+            : Color.secondary.opacity(0.45)
+    }
+
+    private var tpsColor: Color {
+        guard snapshot.tps > 0 else {
+            return Color.primary.opacity(colorScheme == .dark ? 0.86 : 0.78)
+        }
+        return colorScheme == .dark
+            ? Color(red: 0.42, green: 0.68, blue: 1.0)
+            : Color(red: 0.11, green: 0.36, blue: 0.88)
+    }
+
+    private var labelColor: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.88 : 0.82)
+    }
+
+    private var cacheColor: Color {
+        guard snapshot.hasCacheData else {
+            return Color.primary.opacity(0.48)
+        }
+        if snapshot.cachePctThreeMinutes >= 85.0 {
+            return colorScheme == .dark
+                ? Color(red: 0.24, green: 0.82, blue: 0.54)
+                : Color(red: 0.04, green: 0.55, blue: 0.31)
+        } else if snapshot.cachePctThreeMinutes >= 60.0 {
+            return colorScheme == .dark
+                ? Color(red: 0.98, green: 0.64, blue: 0.22)
+                : Color(red: 0.82, green: 0.38, blue: 0.02)
+        }
+        return colorScheme == .dark
+            ? Color(red: 1.0, green: 0.42, blue: 0.42)
+            : Color(red: 0.80, green: 0.14, blue: 0.14)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let currentSize = (geo.size.width > 0 && geo.size.height > 0) ? geo.size : WindowSizePolicy.minimalSize
+            let style = Self.layoutStyle(forSize: currentSize)
+            let scale = Self.contentScale(forSize: currentSize)
+
+            ZStack {
+                WindowDragArea()
+
+                switch style {
+                case .stackedCompact:
+                    stackedCompactBody(scale: scale)
+                case .horizontalExpanded:
+                    horizontalExpandedBody(scale: scale)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.16)) {
+                    isHoveringCard = hovering
+                }
+            }
+            .onTapGesture(count: 2) {
+                onExitMinimalMode()
+            }
+        }
+    }
+
+    private func stackedCompactBody(scale: CGFloat) -> some View {
+        let dotSize = 7.5 * scale
+        let primaryNumFont = 16.5 * scale
+        let unitFont = 13.5 * scale
+        let labelFont = 13.5 * scale
+        let cacheNumFont = 15.5 * scale
+        let hPad = 10.0 * scale
+        let vPad = 5.5 * scale
+        let btnSize = min(max(26.0 * scale, 24.0), 34.0)
+        let btnIcon = min(max(12.5 * scale, 11.5), 16.0)
+
+        return ZStack {
+            VStack(spacing: 2.0 * scale) {
+                HStack(alignment: .firstTextBaseline, spacing: 4 * scale) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: dotSize, height: dotSize)
+                        .shadow(
+                            color: (snapshot.activeAgentCount > 0 || snapshot.hasAlert)
+                                ? statusDotColor.opacity(0.45)
+                                : .clear,
+                            radius: 2.5 * scale
+                        )
+                        .alignmentGuide(.firstTextBaseline) { d in d[VerticalAlignment.center] + 4.0 * scale }
+
+                    Spacer(minLength: 4)
+
+                    HStack(alignment: .firstTextBaseline, spacing: 2.5 * scale) {
+                        Text(snapshot.tpsNumberText)
+                            .font(.system(size: primaryNumFont, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundColor(tpsColor)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Text("t/s")
+                            .font(.system(size: unitFont, weight: .bold, design: .rounded))
+                            .foregroundColor(tpsColor)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 4 * scale) {
+                    Text("3m")
+                        .font(.system(size: labelFont, weight: .bold, design: .rounded))
+                        .foregroundColor(labelColor)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    Text(snapshot.cachePctText)
+                        .font(.system(size: cacheNumFont, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundColor(cacheColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+            }
+            .padding(.horizontal, hPad)
+            .padding(.vertical, vPad)
+            .allowsHitTesting(false)
+            .opacity(isHoveringCard ? 0.16 : 1.0)
+
+            if isHoveringCard {
+                HStack(spacing: 10 * scale) {
+                    ImpeccableIconButton(
+                        icon: "pip.exit",
+                        tooltip: L10n.t(.exitMinimalModeTooltip, lang),
+                        size: btnSize,
+                        iconSize: btnIcon
+                    ) {
+                        onExitMinimalMode()
+                    }
+
+                    ImpeccableIconButton(
+                        icon: "xmark",
+                        tooltip: WindowClosePolicy.headerCloseTooltip(language: lang),
+                        hoverTint: .red,
+                        hoverFill: Color.red.opacity(0.14),
+                        size: btnSize,
+                        iconSize: btnIcon
+                    ) {
+                        onClose()
+                    }
+                }
+                .padding(.horizontal, 8 * scale)
+                .padding(.vertical, 4 * scale)
+                .background(
+                    RoundedRectangle(cornerRadius: 8 * scale, style: .continuous)
+                        .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.78 : 0.86))
+                )
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private func horizontalExpandedBody(scale: CGFloat) -> some View {
+        let numFont = min(max(15.0 * scale, 13.5), 18.0)
+        let subFont = min(max(13.0 * scale, 12.0), 15.5)
+
+        return HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 7, height: 7)
+
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(snapshot.tpsNumberText)
+                        .font(.system(size: numFont, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundColor(tpsColor)
+                        .lineLimit(1)
+                    Text("t/s")
+                        .font(.system(size: subFont, weight: .bold, design: .rounded))
+                        .foregroundColor(tpsColor)
+                        .lineLimit(1)
+                }
+
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor).opacity(0.45))
+                    .frame(width: 0.75, height: 14)
+
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text("3m")
+                        .font(.system(size: subFont, weight: .bold, design: .rounded))
+                        .foregroundColor(labelColor)
+                        .lineLimit(1)
+                    Text(snapshot.cachePctText)
+                        .font(.system(size: numFont, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundColor(cacheColor)
+                        .lineLimit(1)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: true)
+            .allowsHitTesting(false)
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 4) {
+                ImpeccableIconButton(
+                    icon: "pip.exit",
+                    tooltip: L10n.t(.exitMinimalModeTooltip, lang),
+                    size: 24,
+                    iconSize: 11.5
+                ) {
+                    onExitMinimalMode()
+                }
+
+                ImpeccableIconButton(
+                    icon: "xmark",
+                    tooltip: WindowClosePolicy.headerCloseTooltip(language: lang),
+                    hoverTint: .red,
+                    hoverFill: Color.red.opacity(0.14),
+                    size: 24,
+                    iconSize: 11.5
+                ) {
+                    onClose()
+                }
+            }
+            .fixedSize(horizontal: true, vertical: true)
+        }
+        .padding(.horizontal, 11)
     }
 }
 
@@ -762,6 +1032,7 @@ struct MainDashboardView: View {
     @State private var showCreateProfileSheet = false
     @State private var showSettingsPopover = false
     @State private var showLogsSheet = false
+    @State private var isMinimalMode = false
     @State private var newProfileName = ""
     @State private var newProfileNotes = ""
     @State private var newProfileDataDir = ""
@@ -783,8 +1054,32 @@ struct MainDashboardView: View {
     }
 
     var body: some View {
+        if isMinimalMode {
+            let minimalSnapshot = MinimalStatusPolicy.snapshot(
+                samples: store.liveTelemetrySamples,
+                payload: store.payload
+            )
+            return AnyView(
+                MainDashboardWindowChrome.apply(
+                    to: MinimalStatusBarView(
+                        snapshot: minimalSnapshot,
+                        lang: lang,
+                        onExitMinimalMode: {
+                            toggleMinimalMode(false)
+                        },
+                        onClose: {
+                            closeCurrentWindow()
+                        }
+                    ),
+                    showsResizeGrip: false,
+                    enablesEdgeResize: true,
+                    cornerRadius: 12
+                )
+                .environment(\.agyLanguage, lang)
+            )
+        }
         let metrics = layoutMetrics
-        return MainDashboardWindowChrome.apply(to:
+        return AnyView(MainDashboardWindowChrome.apply(to:
         ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
 
@@ -942,6 +1237,24 @@ struct MainDashboardView: View {
             discoveryLogsSheetView
                 .environment(\.agyLanguage, lang)
         }
+        )
+    }
+
+    private func toggleMinimalMode(_ enabled: Bool) {
+        if enabled {
+            isAccountPickerOpen = false
+            showSettingsPopover = false
+        }
+        isMinimalMode = enabled
+        AGYAppDelegate.shared?.setMinimalMode(enabled, isStandaloneWindow: isStandaloneWindow)
+    }
+
+    private func closeCurrentWindow() {
+        if let delegate = AGYAppDelegate.shared {
+            delegate.closeWindow(isStandaloneWindow: isStandaloneWindow)
+        } else {
+            NSApp.keyWindow?.orderOut(nil)
+        }
     }
 
     private var headerBar: some View {
@@ -967,15 +1280,11 @@ struct MainDashboardView: View {
                     store.fetchUsageHistory(force: true)
                 }
             },
-            onOpenStandalone: {
-                AGYAppDelegate.shared?.openStandaloneWindow()
+            onToggleMinimalMode: {
+                toggleMinimalMode(true)
             },
             onClose: {
-                if let delegate = AGYAppDelegate.shared {
-                    delegate.closeWindow(isStandaloneWindow: isStandaloneWindow)
-                } else {
-                    NSApp.keyWindow?.orderOut(nil)
-                }
+                closeCurrentWindow()
             }
         )
     }
