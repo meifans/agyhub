@@ -15,7 +15,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-13.0%2B-000000?logo=apple" alt="macOS 13.0+" />
   <img src="https://img.shields.io/badge/Swift-Native-F05138?logo=swift&logoColor=white" alt="Swift" />
-  <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MIT + NO CLAUDE License (MITNC-1.0)" /></a>
 </p>
 
 > **A quick note:** This is a personal project shaped out of my own heavy daily use, built end-to-end with **Hakimi** (*Chinese netizens' affectionate nickname for Google Gemini—a playful phonetic pun on "Gemini" blended with the viral "Hakimi" cat meme*). I make no promises that it works in every quirky setup (other than mine), no promises of quick issue replies, and no promises I won't rewrite half of it on a whim—only that I use it every single day, and keep it restrained, transparent, and focused on what matters. If it fits your workflow, take it and enjoy; if anything feels off, just tell your agent to change it—and if it turns out great, feel free to bring it back here.
@@ -136,6 +136,6 @@ For repository layout and module navigation, see [INDEX.md](INDEX.md). For archi
 
 ## License & Disclaimer
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (source-available; excludes Anthropic, PBC and its affiliates, products, and models).
 
 Agyhub is an independent, unofficial community tool and is not affiliated with or endorsed by Google or Antigravity. It performs local read-only log analysis and uses standard OS/native environment mechanisms without modifying official binaries or routing traffic through third-party proxies.

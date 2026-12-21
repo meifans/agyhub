@@ -12,7 +12,7 @@ Agyhub/
 ├── AGENTS.md                       # Agent 开发入口、凭证隔离契约与修改红线
 ├── README.md                       # 英文项目说明
 ├── README.zh-CN.md                 # 中文项目说明
-├── LICENSE                         # MIT 开源协议
+├── LICENSE                         # MIT + NO CLAUDE (MITNC-1.0) 协议
 ├── build_app.sh                    # 原生编译与打包脚本（支持 --universal / --dmg / --version / --sync-tools）
 ├── agy-monitor.py                  # 本地只读监控引擎（3,627 行，--json / --daemon / 终端 TUI）
 ├── agy-top                         # 终端看板启动包装脚本（自动优先选用 .venv 中的 Python）

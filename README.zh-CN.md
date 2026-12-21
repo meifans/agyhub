@@ -15,7 +15,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-13.0%2B-000000?logo=apple" alt="macOS 13.0+" />
   <img src="https://img.shields.io/badge/Swift-Native-F05138?logo=swift&logoColor=white" alt="Swift" />
-  <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MIT + NO CLAUDE License (MITNC-1.0)" /></a>
 </p>
 
 > **写在前面**：这是一个由我自己在日常重度使用中顺手打磨出来的个人项目，全程由**哈基米**（国内网友对 Google Gemini 的爱称——源于 “Gemini” 的中文谐音与二次元“哈基米”猫咪热梗）协作完成。我不保证它能适配所有人的奇怪环境（除了我的以外），不保证及时响应 Issue，也不保证明天不会心血来潮推翻重写——但它是我每天都在真实使用的工具，克制、透明，只做该做的事。如果刚好合用，欢迎拿去；哪里用着不顺手，直接让你的 Agent 改掉就是——改出好东西了，也欢迎带回这里。
@@ -136,6 +136,6 @@ python3 tests/test_agy_monitor.py
 
 ## 开源协议与免责声明
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 发布（源码可用协议，排除 Anthropic, PBC 及其关联方、产品与模型）。
 
 Agyhub 为非官方社区工具，与 Google 或 Antigravity 官方无任何从属关系。所有功能均基于本地只读日志分析与系统原生机制实现，不修改官方程序，也不提供代理或中转服务。
